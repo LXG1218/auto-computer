@@ -5,17 +5,33 @@ from __future__ import annotations
 import argparse
 import ctypes
 from ctypes import wintypes
+import json
 import math
 import os
 from pathlib import Path
+import queue
+import subprocess
+import sys
+import threading
 import time
 from typing import Any
 
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
+try:
+    from .pointer_particles import ParticleTrail
+    from .pointer_visual import CLICK_EFFECT_SECONDS, pointer_json_state, pointer_metrics, render_pointer_bgra
+except ImportError:
+    import sys
+    if str(Path(__file__).resolve().parent) not in sys.path:
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from pointer_particles import ParticleTrail
+    from pointer_visual import CLICK_EFFECT_SECONDS, pointer_json_state, pointer_metrics, render_pointer_bgra
 
 BANNER_TEXT = "Auto Computer 正在借用前台 · 按 Esc 立即急停"
 ABORT_BANNER_TEXT = "已收到急停 · 正在立即中止操作"
+PREVIEW_BANNER_TEXT = "Auto Computer 指针预览 · Esc 退出"
+PREVIEW_ABORT_BANNER_TEXT = "正在退出指针预览"
 VK_ESCAPE = 0x1B
 VK_PAUSE = 0x13
 GLOW_DEPTH = 68
@@ -296,6 +312,8 @@ def prepare_banner_assets(
     height: int = BANNER_H,
     scale: float = 1.0,
     max_width: int | None = None,
+    normal_text: str = BANNER_TEXT,
+    abort_text: str = ABORT_BANNER_TEXT,
 ) -> dict[str, Any]:
     """Precompute 2x supersampled capsule geometry & crisp cached RGBA text layers."""
     ss = 2
@@ -304,7 +322,7 @@ def prepare_banner_assets(
     dummy_draw = ImageDraw.Draw(Image.new("RGBA", (16, 16), (0, 0, 0, 0)))
     max_tw = max(
         dummy_draw.textbbox((0, 0), lbl, font=font)[2] - dummy_draw.textbbox((0, 0), lbl, font=font)[0]
-        for lbl in (BANNER_TEXT, ABORT_BANNER_TEXT)
+        for lbl in (normal_text, abort_text)
     )
     pad_left = int(height * 0.62 * ss + round(18 * s) * ss)
     pad_right = int(round(26 * s) * ss)
@@ -362,8 +380,8 @@ def prepare_banner_assets(
         "ring_mask": _down2(ring),
         "ang_u": ang1,
         "dot_dist": dot1,
-        "text_normal": _text_layer(BANNER_TEXT),
-        "text_abort": _text_layer(ABORT_BANNER_TEXT),
+        "text_normal": _text_layer(normal_text),
+        "text_abort": _text_layer(abort_text),
     }
 
 
@@ -517,9 +535,36 @@ def _enum_monitors(user32: Any) -> list[tuple[int, int, int, int]]:
     return monitors
 
 
-def run_guard(abort_file: Path | None, parent_pid: int | None = None, duration: float | None = None) -> int:
+def _present_pointer_trail(
+    trail: Any,
+    tip: tuple[int, int] | None,
+    now: float,
+    put_layer: Any,
+    drop_layer: Any,
+) -> bool:
+    """Advance the world-coordinate trail and present its independently cropped layer."""
+    trail.advance(tip, now)
+    rendered = trail.render(tip, now) if tip is not None else None
+    if rendered is None:
+        drop_layer("trail")
+        return False
+    frame, origin = rendered
+    put_layer("trail", origin, frame, hotspot=(0, 0))
+    return True
+
+
+def run_guard(
+    abort_file: Path | None,
+    parent_pid: int | None = None,
+    duration: float | None = None,
+    pointer_state_path: Path | None = None,
+    preview_pointer: bool = False,
+    aurora_cursor: bool = False,
+) -> int:
     if os.name != "nt":
-        return 0
+        return 1 if preview_pointer or aurora_cursor else 0
+    if aurora_cursor and not preview_pointer:
+        return 1
 
     user32 = ctypes.WinDLL("user32", use_last_error=True)
     gdi32 = ctypes.WinDLL("gdi32", use_last_error=True)
@@ -561,6 +606,14 @@ def run_guard(abort_file: Path | None, parent_pid: int | None = None, duration: 
 
     user32.GetSystemMetrics.argtypes = [ctypes.c_int]
     user32.GetSystemMetrics.restype = ctypes.c_int
+    class _CURSORINFO(ctypes.Structure):
+        _fields_ = [("cbSize", wintypes.DWORD), ("flags", wintypes.DWORD),
+                    ("hCursor", wintypes.HANDLE), ("ptScreenPos", wintypes.POINT)]
+
+    user32.GetCursorInfo.argtypes = [ctypes.POINTER(_CURSORINFO)]
+    user32.GetCursorInfo.restype = wintypes.BOOL
+    user32.GetCursorPos.argtypes = [ctypes.POINTER(wintypes.POINT)]
+    user32.GetCursorPos.restype = wintypes.BOOL
     user32.GetAsyncKeyState.argtypes = [ctypes.c_int]
     user32.GetAsyncKeyState.restype = ctypes.c_short
     user32.EnumDisplayMonitors.argtypes = [wintypes.HDC, ctypes.POINTER(wintypes.RECT), ctypes.c_void_p, wintypes.LPARAM]
@@ -640,7 +693,9 @@ def run_guard(abort_file: Path | None, parent_pid: int | None = None, duration: 
 
     cls_glow = f"ACGlow_{os.getpid()}"
     cls_banner = f"ACBanner_{os.getpid()}"
-    for cls_name in (cls_glow, cls_banner):
+    cls_pointer = f"ACPointer_{os.getpid()}"
+    class_names = (cls_glow, cls_banner, cls_pointer)
+    for cls_name in class_names:
         wc = WNDCLASSEXW(
             cbSize=ctypes.sizeof(WNDCLASSEXW),
             style=0,
@@ -669,6 +724,9 @@ def run_guard(abort_file: Path | None, parent_pid: int | None = None, duration: 
         return hw
 
     surfaces: list[_LayeredSurface] = []
+    pointer_layers: dict[str, tuple[int, _LayeredSurface, tuple[int, int] | None]] = {}
+    pointer_hwnds: set[int] = set()
+    native_cursor_process: subprocess.Popen[str] | None = None
     try:
         for mx, my, mw, mh in monitors:
             m_scale = _display_scale(mw, mh)
@@ -688,7 +746,11 @@ def run_guard(abort_file: Path | None, parent_pid: int | None = None, duration: 
         bw_cap = max(240, pmw - 40)
         bh = max(BANNER_H, round(BANNER_H * p_scale))
         bw_init = min(max(BANNER_W, round(BANNER_W * p_scale)), bw_cap)
-        banner_assets = prepare_banner_assets(bw_init, bh, scale=p_scale, max_width=bw_cap)
+        banner_assets = prepare_banner_assets(
+            bw_init, bh, scale=p_scale, max_width=bw_cap,
+            normal_text=PREVIEW_BANNER_TEXT if preview_pointer else BANNER_TEXT,
+            abort_text=PREVIEW_ABORT_BANNER_TEXT if preview_pointer else ABORT_BANNER_TEXT,
+        )
         bw = int(banner_assets["w"])
         bx = pmx + max(0, (pmw - bw) // 2)
         by = pmy + round(BANNER_TOP_MARGIN * p_scale)
@@ -696,8 +758,128 @@ def run_guard(abort_file: Path | None, parent_pid: int | None = None, duration: 
         banner_surf = _LayeredSurface(user32, gdi32, screen_dc, banner_hw, bx, by, bw, bh) if banner_hw else None
         if banner_surf:
             surfaces.append(banner_surf)
+        if preview_pointer and (not screen_dc or banner_surf is None):
+            return 1
+
+        if aurora_cursor:
+            helper_path = Path(__file__).resolve().with_name("native_cursor_preview.py")
+            native_cursor_process = subprocess.Popen(
+                [sys.executable, str(helper_path)],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            helper_process = native_cursor_process
+            ready_queue: queue.Queue[str] = queue.Queue(maxsize=1)
+            threading.Thread(
+                target=lambda process=helper_process: ready_queue.put(
+                    process.stdout.readline() if process.stdout else ""
+                ),
+                daemon=True,
+            ).start()
+            try:
+                ready = ready_queue.get(timeout=2.0)
+            except queue.Empty:
+                ready = ""
+            if ready.strip() != "ready":
+                if native_cursor_process.stdin:
+                    native_cursor_process.stdin.close()
+                if native_cursor_process.poll() is not None:
+                    native_cursor_process.wait()
+                native_cursor_process = None
+                return 1
+            if native_cursor_process.stdout:
+                native_cursor_process.stdout.close()
+
+        cursor_h = 32  # fixed physical reference size; independent of user DPI scaling
+        preview_hides_native_cursor = (
+            False if preview_pointer else os.environ.get("AUTO_COMPUTER_PREVIEW_HIDES_CURSOR") == "1"
+        )
+        cursor_info = _CURSORINFO()
+        cursor_info.cbSize = ctypes.sizeof(cursor_info)
+
+        def _native_cursor_overlaps(pos: tuple[int, int]) -> bool:
+            if preview_hides_native_cursor or not user32.GetCursorInfo(ctypes.byref(cursor_info)):
+                return False
+            point = cursor_info.ptScreenPos
+            return bool(cursor_info.flags & 1) and abs(point.x - pos[0]) <= 8 and abs(point.y - pos[1]) <= 8
+
+        def _clamp_pointer(pos: tuple[int, int]) -> tuple[int, int]:
+            best = None
+            best_distance = None
+            for mx, my, mw, mh in monitors:
+                candidate = (min(mx + mw - 1, max(mx, pos[0])), min(my + mh - 1, max(my, pos[1])))
+                distance = (candidate[0] - pos[0]) ** 2 + (candidate[1] - pos[1]) ** 2
+                if best_distance is None or distance < best_distance:
+                    best, best_distance = candidate, distance
+                if distance == 0:
+                    return candidate
+            return best or pos
+
+        def _drop_pointer_layer(key: str) -> None:
+            entry = pointer_layers.pop(key, None)
+            if entry is None:
+                return
+            hw, surf, _pos = entry
+            surf.close()
+            if surf in surfaces:
+                surfaces.remove(surf)
+            if hw in hwnds:
+                hwnds.remove(hw)
+            pointer_hwnds.discard(hw)
+            user32.DestroyWindow(hw)
+
+        def _put_pointer_layer(
+            key: str, pos: tuple[int, int], frame: np.ndarray, hotspot: tuple[int, int] | None = None
+        ) -> None:
+            hotspot = hotspot or (pointer_metrics(cursor_h)["pad"], pointer_metrics(cursor_h)["pad"])
+            height, width = frame.shape[:2]
+            x, y = pos[0] - hotspot[0], pos[1] - hotspot[1]
+            entry = pointer_layers.get(key)
+            if entry is None:
+                hw = _make_win(cls_pointer, x, y, width, height)
+                if not hw:
+                    return
+                pointer_hwnds.add(hw)
+                surf = _LayeredSurface(user32, gdi32, screen_dc, hw, x, y, width, height)
+                surfaces.append(surf)
+            else:
+                hw, surf, old_pos = entry
+                if surf.array.shape[:2] != (height, width):
+                    _drop_pointer_layer(key)
+                    hw = _make_win(cls_pointer, x, y, width, height)
+                    if not hw:
+                        return
+                    pointer_hwnds.add(hw)
+                    surf = _LayeredSurface(user32, gdi32, screen_dc, hw, x, y, width, height)
+                    surfaces.append(surf)
+                elif pos == old_pos and surf.x == x and surf.y == y:
+                    surf.array[...] = frame
+                    surf.commit()
+                    return
+                surf.x, surf.y = x, y
+                surf._pt_dst.x, surf._pt_dst.y = x, y
+                user32.SetWindowPos(hw, _HWND_TOPMOST, x, y, width, height, _SWP_NOACTIVATE | _SWP_SHOWWINDOW)
+            surf.array[...] = frame
+            surf.commit()
+            pointer_layers[key] = (hw, surf, pos)
 
         abort_state = {"triggered": False, "at": 0.0}
+        pointer_state: dict[str, Any] = {"active": None, "click": None, "click_id": 0, "finished": False, "human": None}
+        pointer_stat: tuple[int, int] | None = None
+        active_pos: tuple[int, int] | None = None
+        active_show_body = True
+        pointer_trail = ParticleTrail(cursor_h)
+        click_id = 0
+        legacy_click: tuple[tuple[int, int], float] | None = None
+        click_marks: dict[int, tuple[tuple[int, int], float]] = {}
+        seen_click_ids: set[int] = set()
+        preview_click_id = 0
+        preview_buttons: tuple[bool, ...] | None = None
+        last_human: tuple[str, tuple[int, int]] | None = None
+        finished_visuals_hidden = False
 
         def _trigger_abort() -> None:
             if not abort_state["triggered"]:
@@ -719,7 +901,8 @@ def run_guard(abort_file: Path | None, parent_pid: int | None = None, duration: 
         msg = wintypes.MSG()
         start_t = time.monotonic()
         last_topmost = start_t
-        frame_interval = 1.0 / TARGET_FPS
+        last_aura = 0.0
+        frame_interval = 1.0 / (60.0 if pointer_state_path or preview_pointer else TARGET_FPS)
 
         try:
             while True:
@@ -731,7 +914,7 @@ def run_guard(abort_file: Path | None, parent_pid: int | None = None, duration: 
                 if not _parent_alive(kernel32, parent_pid):
                     break
 
-                if not hook_handle:
+                if not hook_handle and not pointer_state.get("finished"):
                     if (user32.GetAsyncKeyState(VK_ESCAPE) & 0x8000) or (user32.GetAsyncKeyState(VK_PAUSE) & 0x8000):
                         _trigger_abort()
 
@@ -739,18 +922,132 @@ def run_guard(abort_file: Path | None, parent_pid: int | None = None, duration: 
                     user32.TranslateMessage(ctypes.byref(msg))
                     user32.DispatchMessageW(ctypes.byref(msg))
 
+                if preview_pointer:
+                    point = wintypes.POINT()
+                    if not user32.GetCursorPos(ctypes.byref(point)):
+                        return 1
+                    pos = _clamp_pointer((int(point.x), int(point.y)))
+                    sampled_buttons = tuple(
+                        bool(user32.GetAsyncKeyState(vk) & 0x8000)
+                        for vk in (0x01, 0x02, 0x04, 0x05, 0x06)
+                    )
+                    if preview_buttons is None:
+                        preview_buttons = sampled_buttons
+                    else:
+                        for pressed, was_pressed in zip(sampled_buttons, preview_buttons):
+                            if pressed and not was_pressed:
+                                preview_click_id += 1
+                                click_marks[preview_click_id] = (pos, now)
+                        preview_buttons = sampled_buttons
+                    pointer_state["active"] = pos
+                elif pointer_state_path is not None:
+                    try:
+                        st = pointer_state_path.stat()
+                        version = (st.st_mtime_ns, st.st_size)
+                        if version != pointer_stat:
+                            parsed = json.loads(pointer_state_path.read_text(encoding="utf-8-sig"))
+                            pointer_state = pointer_json_state(parsed)
+                            pointer_stat = version
+                    except (OSError, ValueError, TypeError):
+                        # Retain the last complete state while an atomic producer write is in flight.
+                        pass
+
+                if preview_pointer or pointer_state_path is not None:
+                    human = pointer_state.get("human")
+                    human_signature = (human["kind"], human["point"]) if human else None
+                    human_new = human_signature is not None and human_signature != last_human
+                    last_human = human_signature
+                    if human_new and human["kind"] == "click":
+                        legacy_click = (_clamp_pointer(human["point"]), now)
+                    raw_active = None if human else pointer_state["active"]
+                    new_active = _clamp_pointer(raw_active) if raw_active is not None else None
+                    active_dirty = False
+                    if new_active != active_pos:
+                        active_pos = new_active
+                        active_dirty = True
+                    if active_pos is None:
+                        _drop_pointer_layer("active")
+                    else:
+                        # The live cursor is the sole pointer owner during preview. On the normal
+                        # automation path, suppress the overlay body only when it overlaps Windows.
+                        show_body = not preview_pointer and not _native_cursor_overlaps(active_pos)
+                        active_dirty = active_dirty or show_body != active_show_body
+                        active_show_body = show_body
+                        if active_dirty:
+                            if show_body:
+                                frame, hotspot = render_pointer_bgra(cursor_h)
+                                _put_pointer_layer("active", active_pos, frame, hotspot)
+                            else:
+                                _drop_pointer_layer("active")
+
+                    trail_visible = _present_pointer_trail(
+                        pointer_trail, active_pos, now, _put_pointer_layer, _drop_pointer_layer
+                    )
+
+                    normalized_events = pointer_state.get("click_events", [])
+                    if normalized_events:
+                        for event_id, point, event_at in normalized_events:
+                            if event_id in seen_click_ids:
+                                continue
+                            seen_click_ids.add(event_id)
+                            pos = _clamp_pointer(point)
+                            click_marks[event_id] = (pos, event_at)
+                        if len(seen_click_ids) > 128:
+                            floor_id = max(seen_click_ids) - 64
+                            seen_click_ids = {event_id for event_id in seen_click_ids if event_id >= floor_id}
+                    elif not human and pointer_state["click_id"] > click_id:
+                        # Legacy/manual demos do not provide event timestamps.
+                        click_id = pointer_state["click_id"]
+                        raw_click = pointer_state["click"]
+                        legacy_click = (_clamp_pointer(raw_click), now) if raw_click is not None else None
+
+                    for event_id, (pos, event_at) in list(click_marks.items()):
+                        # A producer may publish after this loop's `now` sample;
+                        # preserve that event and render its first frame at age zero.
+                        age = max(0.0, now - event_at)
+                        key = f"click:{event_id}"
+                        if age >= CLICK_EFFECT_SECONDS:
+                            _drop_pointer_layer(key)
+                            del click_marks[event_id]
+                            continue
+                        frame, _hotspot = render_pointer_bgra(cursor_h, show_cursor=False, click_elapsed=age)
+                        _put_pointer_layer(key, pos, frame)
+                    if legacy_click is not None:
+                        pos, event_at = legacy_click
+                        age = now - event_at
+                        if age < 0 or age >= CLICK_EFFECT_SECONDS:
+                            _drop_pointer_layer("click:legacy")
+                            legacy_click = None
+                        else:
+                            frame, _hotspot = render_pointer_bgra(cursor_h, show_cursor=False, click_elapsed=age)
+                            _put_pointer_layer("click:legacy", pos, frame)
+
+                    if pointer_state["finished"] and not finished_visuals_hidden:
+                        finished_visuals_hidden = True
+                        if hook_handle:
+                            user32.UnhookWindowsHookEx(hook_handle)
+                            hook_handle = 0
+                        for hw in list(hwnds):
+                            if hw not in pointer_hwnds:
+                                user32.ShowWindow(hw, 0)  # hide aura/banner while click marks finish locally
+
+                    if pointer_state["finished"] and not click_marks and legacy_click is None and not trail_visible:
+                        break
+
                 aborted = abort_state["triggered"]
                 raw_fade = min(1.0, elapsed / FADE_IN_SECONDS)
                 fade = 1.0 - (1.0 - raw_fade) ** 2
                 if aborted:
                     fade = 1.0
 
-                for geom, surf in edge_entries:
-                    render_edge_bgra(geom, elapsed, aborted=aborted, fade=fade, out_bgra=surf.array)
-                    surf.commit()
-                if banner_surf is not None:
-                    render_banner_bgra(banner_assets, elapsed, aborted=aborted, fade=fade, out_bgra=banner_surf.array)
-                    banner_surf.commit()
+                if not finished_visuals_hidden and (elapsed - last_aura >= 1.0 / TARGET_FPS or last_aura == 0.0):
+                    last_aura = elapsed
+                    for geom, surf in edge_entries:
+                        render_edge_bgra(geom, elapsed, aborted=aborted, fade=fade, out_bgra=surf.array)
+                        surf.commit()
+                    if banner_surf is not None:
+                        render_banner_bgra(banner_assets, elapsed, aborted=aborted, fade=fade, out_bgra=banner_surf.array)
+                        banner_surf.commit()
 
                 if aborted and (now - abort_state["at"]) >= ABORT_FLASH_SECONDS:
                     break
@@ -759,6 +1056,8 @@ def run_guard(abort_file: Path | None, parent_pid: int | None = None, duration: 
                     last_topmost = now
                     flags = _SWP_NOMOVE | _SWP_NOSIZE | _SWP_NOACTIVATE | _SWP_SHOWWINDOW
                     for hw in hwnds:
+                        if hw in pointer_hwnds or finished_visuals_hidden:
+                            continue
                         user32.SetWindowPos(hw, _HWND_TOPMOST, 0, 0, 0, 0, flags)
 
                 step_cost = time.monotonic() - now
@@ -768,11 +1067,20 @@ def run_guard(abort_file: Path | None, parent_pid: int | None = None, duration: 
             if hook_handle:
                 user32.UnhookWindowsHookEx(hook_handle)
     finally:
+        if native_cursor_process is not None:
+            if native_cursor_process.stdin:
+                native_cursor_process.stdin.close()
+            try:
+                native_cursor_process.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                # The helper owns restoration and exits after it observes EOF; never kill it
+                # before its finally block can put the saved arrow back.
+                pass
         for surf in surfaces:
             surf.close()
         for hw in hwnds:
             user32.DestroyWindow(hw)
-        for cname in (cls_glow, cls_banner):
+        for cname in class_names:
             user32.UnregisterClassW(cname, hinst)
         if screen_dc:
             user32.ReleaseDC(0, screen_dc)
@@ -784,9 +1092,22 @@ def main() -> int:
     parser.add_argument("--abort-file", default=None)
     parser.add_argument("--parent-pid", type=int, default=None)
     parser.add_argument("--duration", type=float, default=None)
+    pointer_mode = parser.add_mutually_exclusive_group()
+    pointer_mode.add_argument("--pointer-state", default=None)
+    pointer_mode.add_argument(
+        "--preview-pointer", action="store_true",
+        help="Preview live desktop pointer movement and clicks without injecting input",
+    )
+    parser.add_argument(
+        "--aurora-cursor", action="store_true",
+        help="Temporarily replace the Windows normal arrow during pointer preview",
+    )
     args = parser.parse_args()
     abort_path = Path(args.abort_file) if args.abort_file else None
-    return run_guard(abort_path, args.parent_pid, args.duration)
+    pointer_path = Path(args.pointer_state) if args.pointer_state else None
+    return run_guard(
+        abort_path, args.parent_pid, args.duration, pointer_path, args.preview_pointer, args.aurora_cursor
+    )
 
 
 if __name__ == "__main__":

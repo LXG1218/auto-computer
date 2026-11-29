@@ -45,6 +45,7 @@ $py = if ($env:AUTO_COMPUTER_PYTHON) { $env:AUTO_COMPUTER_PYTHON } else { $runti
    - 已知目标窗口和已验证绑定时，直接调用 `run_actions`。示例 `{"hwnd":"0x12345","binding_app":"Example","actions":[{"op":"invoke","binding":"apply"},{"op":"read","binding":"status","key":"name"}]}`。`binding_app` 用窗口所属进程名（省略 `.exe`），`binding` 用已登记的动作名。工具核对 PID 并要求绑定只命中一个控件。出现失败时按返回的步骤结果定向检查，再继续尚未完成的动作。
    - 需要找控件时，先按进程 `list_windows`（Win32 进程内直查，不拉起 UIA 守护进程；默认已过滤输入法/0×0 噪声窗，必要时传 `include_hidden:true`），再用控件名或 ID 定向 `inspect_window`。重复查看同一窗口、同一筛选时可传上次完整结果的 `tree_id` 作 `delta_base`。后台执行仍强制 `AutoSetFocus=false`（空闲 10 分钟自动回收守护进程）。
    - **短暂借前台**：`foreground_desktop`（传 `foreground=true`、`expected_pid`、`expected_bounds`、`expected_foreground`）。`click`/`drag` 自动先检 `POINT_COVERED` 遮挡；所有输入动作自动触发 `foreground_guard.py` 屏幕边缘光晕、顶部窄提示条与 `Esc` 急停，动作完即收起。
+   - **同窗多点前台点击**：先用 `foreground_desktop(action="screenshot")` 取得 `screenshotId`。已确认同一窗口里有多个稳定且互不影响的点击点时，一次调用 `action="click_batch"`，传 `screenshot_id`、按执行顺序排列的 `points=[[x,y],...]`（物理屏幕坐标）及前台核验参数。本机逐点复核并依次点击。用户接管或目标发生变化时，按返回的部分执行结果核验已完成的动作，再用新截图规划剩余点。动作间确需等待界面稳定时才传 `interval_ms`。
    - **静默启动**：`launch_registered_app(id)` 仅启动 `%AUTO_COMPUTER_HOME%\adapters\launch\<id>.json` 已核验应用（`SW_SHOWMINNOACTIVE`）。
    - **自绘无控件桌面应用（如微信 4.x `Weixin`、QQ/钉钉/飞书/千牛等）**：
      - 碰到桌面应用先查 `adapter_registry.py profile-get <AppName>`；已知控件树为空（如微信 4.x 进程 `Weixin` / 窗类 `Qt51514QWindowIcon`）**直接跳过 `inspect_window` 找子控件**，且勿在无桌面会话的 shell 中调 `GetWindowRect`。

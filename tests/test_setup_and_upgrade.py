@@ -92,6 +92,10 @@ class SetupAndUpgradeTests(unittest.TestCase):
             uia_env = config["mcpServers"]["windows-uia"]["env"]
             self.assertEqual(Path(cmd[cmd.index("-ToolsDir") + 1]), Path(uia_env["AUTO_COMPUTER_TOOLS_DIR"]))
             self.assertTrue((home_dir / "mcp" / "foreground_guard.py").is_file())
+            self.assertTrue((home_dir / "mcp" / "foreground_input.py").is_file())
+            self.assertTrue((home_dir / "mcp" / "pointer_visual.py").is_file())
+            self.assertTrue((home_dir / "mcp" / "pointer_particles.py").is_file())
+            self.assertTrue((home_dir / "mcp" / "native_cursor_preview.py").is_file())
             self.assertTrue((home_dir / "skills" / "auto-computer" / "SKILL.md").is_file())
             for server_name, expected_tool in (("edge-devtools", "daily_browser_run"), ("windows-uia", "run_actions")):
                 server = config["mcpServers"][server_name]

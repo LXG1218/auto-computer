@@ -219,7 +219,7 @@ if (-not $SkipNode -and $nodeCmd -and $npmCmd) {
 else { Write-Warning 'Node.js/npm not found; the Edge MCP will need Node.js. Desktop and skill CLI remain usable.' }
 
 Write-Host '[4/5] Updating runtime, skill, and MCP configuration...'
-foreach ($name in @('desktop_mcp.py', 'edge_mcp.cjs', 'foreground_guard.py')) {
+foreach ($name in @('desktop_mcp.py', 'edge_mcp.cjs', 'foreground_guard.py', 'foreground_input.py', 'pointer_visual.py', 'pointer_particles.py', 'native_cursor_preview.py')) {
     $dst = Join-Path $mcpDir $name
     Save-ExistingFile $dst $backupRoot (Join-Path 'mcp' $name)
     Copy-Item -LiteralPath (Join-Path $repoRoot (Join-Path 'mcp' $name)) -Destination $dst -Force

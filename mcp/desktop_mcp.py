@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 from collections import OrderedDict
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import atexit
 import json
 import os
@@ -17,6 +17,7 @@ import sys
 import tempfile
 import threading
 import time
+import uuid
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -66,6 +67,7 @@ if str(UIA_WORKER.resolve().parent) not in sys.path:
     sys.path.insert(0, str(UIA_WORKER.resolve().parent))
 from desktop_policy import launch_registered_target
 import adapter_registry
+import foreground_input
 
 MAX_ACTIONS = 20
 MAX_WAIT_MS = 10_000
@@ -86,6 +88,9 @@ NOISE_WINDOW_CLASSES = {
 }
 _TREE_CACHE: OrderedDict[str, tuple[str, tuple[Any, ...], list[dict[str, Any]]]] = OrderedDict()
 _TREE_SEQ = 0
+_FOREGROUND_OBSERVATIONS: OrderedDict[str, tuple[Any, tuple[int, int, int, int], int, int, float]] = OrderedDict()
+_FOREGROUND_CLICK_ID = 0
+_ASYNC_POINTER_CLEANUP: set[str] = set()
 
 TOOLS = [
     {
@@ -144,7 +149,7 @@ TOOLS = [
             "type": "object",
             "properties": {
                 "hwnd": {"type": ["string", "integer"]},
-                "action": {"type": "string", "enum": ["screenshot", "click", "drag", "type", "keys", "scroll"]},
+                "action": {"type": "string", "enum": ["screenshot", "click", "drag", "click_batch", "type", "keys", "scroll"]},
                 "foreground": {"type": "boolean"},
                 "expected_pid": {"type": "integer"},
                 "expected_bounds": {"type": "array", "items": {"type": "integer"}},
@@ -159,6 +164,9 @@ TOOLS = [
                 "selector": {"type": "string"},
                 "direction": {"type": "string"},
                 "wheel": {"type": "integer"},
+                "points": {"type": "array", "items": {"type": "array", "items": {"type": "integer"}}},
+                "screenshot_id": {"type": "string"},
+                "interval_ms": {"type": "integer"},
             },
             "required": ["hwnd", "action", "foreground", "expected_pid", "expected_bounds"],
         },
@@ -457,7 +465,7 @@ def _resolve_action_bindings(hwnd: str, raw_actions: Any, binding_app: Any) -> t
 
 
 @contextmanager
-def _foreground_guard(enabled: bool) -> Iterator[Path | None]:
+def _foreground_guard(enabled: bool, pointer_state: Path | None = None) -> Iterator[Path | None]:
     if not enabled or os.name != "nt" or not GUARD_SCRIPT.is_file():
         yield None
         return
@@ -466,9 +474,35 @@ def _foreground_guard(enabled: bool) -> Iterator[Path | None]:
     abort_path = Path(name)
     abort_path.unlink(missing_ok=True)
     proc: subprocess.Popen[bytes] | None = None
+
+    def cleanup_paths() -> None:
+        for item in (abort_path, pointer_state, pointer_state.with_suffix(pointer_state.suffix + ".tmp") if pointer_state else None):
+            if item is not None:
+                try:
+                    item.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+    def reap_guard(child: subprocess.Popen[bytes]) -> None:
+        try:
+            try:
+                child.wait(timeout=0.65)
+            except subprocess.TimeoutExpired:
+                child.terminate()
+                try:
+                    child.wait(timeout=1.0)
+                except Exception:
+                    child.kill()
+        finally:
+            cleanup_paths()
+            if pointer_state is not None:
+                _ASYNC_POINTER_CLEANUP.discard(str(pointer_state))
     try:
+        guard_args = [sys.executable, "-X", "utf8", str(GUARD_SCRIPT), "--abort-file", str(abort_path), "--parent-pid", str(os.getpid())]
+        if pointer_state is not None:
+            guard_args += ["--pointer-state", str(pointer_state)]
         proc = subprocess.Popen(
-            [sys.executable, "-X", "utf8", str(GUARD_SCRIPT), "--abort-file", str(abort_path), "--parent-pid", str(os.getpid())],
+            guard_args,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
@@ -479,25 +513,29 @@ def _foreground_guard(enabled: bool) -> Iterator[Path | None]:
     try:
         yield abort_path
     finally:
+        deferred_cleanup = False
         if proc is not None and proc.poll() is None:
-            if abort_path.is_file():
-                try:
-                    proc.wait(timeout=0.45)
-                except Exception:
-                    pass
-            if proc.poll() is None:
-                try:
-                    proc.terminate()
-                    proc.wait(timeout=1.0)
-                except Exception:
+            if pointer_state is not None:
+                deferred_cleanup = True
+                _ASYNC_POINTER_CLEANUP.add(str(pointer_state))
+                threading.Thread(target=reap_guard, args=(proc,), name="ac-foreground-render-reaper", daemon=True).start()
+            else:
+                if abort_path.is_file():
                     try:
-                        proc.kill()
+                        proc.wait(timeout=0.45)
                     except Exception:
                         pass
-        try:
-            abort_path.unlink(missing_ok=True)
-        except OSError:
-            pass
+                if proc.poll() is None:
+                    try:
+                        proc.terminate()
+                        proc.wait(timeout=1.0)
+                    except Exception:
+                        try:
+                            proc.kill()
+                        except Exception:
+                            pass
+        if not deferred_cleanup:
+            cleanup_paths()
 
 
 def _kill_process_tree(proc: subprocess.Popen[Any]) -> None:
@@ -899,8 +937,9 @@ def _run_uia_oneshot(payload: dict[str, Any], allow_foreground: bool = False) ->
         command = [sys.executable, "-X", "utf8", str(UIA_WORKER)]
         label = "UIA worker"
 
-        with _foreground_guard(allow_foreground) as abort_file:
-            returncode, raw_stdout, raw_stderr = _run_watched(command, timeout_s=PROCESS_TIMEOUT_S, abort_file=abort_file, label=label, env=env)
+        with foreground_input.mutex_lease() if allow_foreground else nullcontext():
+            with _foreground_guard(allow_foreground) as abort_file:
+                returncode, raw_stdout, raw_stderr = _run_watched(command, timeout_s=PROCESS_TIMEOUT_S, abort_file=abort_file, label=label, env=env)
         stdout = raw_stdout.strip()
         if not stdout:
             detail = raw_stderr.strip() or f"{label} exited with code {returncode} without JSON output"
@@ -1280,6 +1319,183 @@ def _winapp_run(argv: list[str], *, abort_file: Path | None = None) -> str:
     return detail[-2000:]
 
 
+def _capture_target_image(hwnd: int, expected_pid: int, expected_bounds: list[int]):
+    from PIL import ImageGrab
+    state = _window_state(hwnd)
+    if state["pid"] != expected_pid or state["bounds"] != expected_bounds or state["foregroundHwnd"] != hwnd:
+        raise BridgeError("target PID, bounds, or foreground changed; re-observe before input")
+    left, top, right, bottom = expected_bounds
+    image = ImageGrab.grab(bbox=(left, top, right, bottom), all_screens=True)
+    if image.size != (right - left, bottom - top):
+        raise BridgeError("target screenshot geometry changed; re-observe before input")
+    after = _window_state(hwnd)
+    if after["pid"] != expected_pid or after["bounds"] != expected_bounds or after["foregroundHwnd"] != hwnd:
+        raise BridgeError("target changed during screenshot; discard capture and re-observe")
+    return image
+
+
+def _target_patch_matches(reference: Any, current: Any, bounds: list[int], x: int, y: int) -> bool:
+    """Compare a 41x41 local target patch; any material change rejects the click."""
+    from PIL import ImageChops
+    left, top, right, bottom = bounds
+    local_x, local_y = x - left, y - top
+    box = (max(0, local_x - 20), max(0, local_y - 20), min(right - left, local_x + 21), min(bottom - top, local_y + 21))
+    before = reference.crop(box).convert("RGB")
+    after = current.crop(box).convert("RGB")
+    diff = ImageChops.difference(before, after)
+    hist = diff.histogram()
+    pixels = before.width * before.height
+    changed = sum(hist[i] for i in range(9, 256)) + sum(hist[256 + i] for i in range(9, 256)) + sum(hist[512 + i] for i in range(9, 256))
+    # Histogram counts channels, so normalize by three; allow small capture noise only.
+    changed_pixels = changed / 3
+    mean = sum(i * hist[i] for i in range(256)) + sum(i * hist[256 + i] for i in range(256)) + sum(i * hist[512 + i] for i in range(256))
+    return changed_pixels / pixels <= 0.02 and mean / (pixels * 3) <= 2.0
+
+
+def _write_pointer_state(path: Path, state: dict[str, Any]) -> None:
+    try:
+        temp = path.with_suffix(path.suffix + ".tmp")
+        temp.write_text(json.dumps(state, separators=(",", ":")), encoding="utf-8")
+        os.replace(temp, path)
+    except OSError:
+        pass
+
+
+def _foreground_coordinate_input(
+    hwnd: int,
+    expected_pid: int,
+    before: dict[str, Any],
+    points: list[tuple[int, int]],
+    action: str,
+    args: dict[str, Any],
+    observation: tuple[Any, tuple[int, int, int, int], int, int, float] | None = None,
+    interval_ms: int = 0,
+    button: str = "left",
+    drag_to: tuple[int, int] | None = None,
+) -> dict[str, Any]:
+    global _FOREGROUND_CLICK_ID
+    bounds = before["bounds"]
+    pointer_fd, pointer_name = tempfile.mkstemp(prefix="ac-pointer-", suffix=".json")
+    os.close(pointer_fd)
+    pointer_state = Path(pointer_name)
+    clicked: list[list[int]] = []
+    click_events: list[list[int | float]] = []
+    reason: str | None = None
+    human: dict[str, Any] | None = None
+    drag_started = False
+    initial = observation[0] if observation else None
+
+    def publish_pointer_state(state: dict[str, Any]) -> None:
+        # Keep the full supported batch so the asynchronous guard can render
+        # every committed click at its own coordinates.
+        state["click_events"] = list(click_events[-50:])
+        _write_pointer_state(pointer_state, state)
+
+    try:
+        publish_pointer_state({"active": None, "click": None, "click_id": _FOREGROUND_CLICK_ID, "finished": False})
+        with foreground_input.input_lease() as monitor:
+            try:
+                with _foreground_guard(True, pointer_state) as abort_file:
+                    monitor.cancel_file = abort_file
+                    monitor.check()
+                    if action == "click_batch":
+                        for index, (x, y) in enumerate(points):
+                            fresh = _capture_target_image(hwnd, expected_pid, bounds)
+                            if not _target_patch_matches(initial, fresh, bounds, x, y):
+                                reason = f"target visuals changed near point {index}; batch stopped before input"
+                                break
+                            _check_point_not_covered(hwnd, expected_pid, x, y)
+                            state = {"active": [x, y], "click": None, "click_id": _FOREGROUND_CLICK_ID, "finished": False}
+                            publish_pointer_state(state)
+                            fresh_state = _window_state(hwnd)
+                            if fresh_state["pid"] != expected_pid or fresh_state["bounds"] != bounds or fresh_state["foregroundHwnd"] != hwnd:
+                                reason = f"target changed before point {index}; batch stopped"
+                                break
+                            monitor.check()
+                            foreground_input.click(x, y, monitor, button)
+                            clicked.append([x, y])
+                            _FOREGROUND_CLICK_ID += 1
+                            click_events.append([_FOREGROUND_CLICK_ID, x, y, time.monotonic()])
+                            del click_events[:-50]
+                            state.update({"active": [x, y], "click": [x, y], "click_id": _FOREGROUND_CLICK_ID})
+                            publish_pointer_state(state)
+                            end = time.monotonic() + interval_ms / 1000
+                            while index + 1 < len(points) and time.monotonic() < end:
+                                monitor.check()
+                                remaining = max(0.0, end - time.monotonic())
+                                if remaining:
+                                    time.sleep(min(0.01, remaining))
+                    elif action == "click":
+                        x, y = points[0]
+                        publish_pointer_state({"active": [x, y], "click": None, "click_id": _FOREGROUND_CLICK_ID, "finished": False})
+                        fresh_state = _window_state(hwnd)
+                        if fresh_state["pid"] != expected_pid or fresh_state["bounds"] != bounds or fresh_state["foregroundHwnd"] != hwnd:
+                            raise foreground_input.InputCancelled("target changed before click")
+                        _check_point_not_covered(hwnd, expected_pid, x, y)
+                        monitor.check()
+                        foreground_input.click(x, y, monitor, button)
+                        clicked.append([x, y])
+                        _FOREGROUND_CLICK_ID += 1
+                        click_events.append([_FOREGROUND_CLICK_ID, x, y, time.monotonic()])
+                        del click_events[:-50]
+                        publish_pointer_state({"active": [x, y], "click": [x, y], "click_id": _FOREGROUND_CLICK_ID, "finished": False})
+                        if button == "double":
+                            fresh_state = _window_state(hwnd)
+                            if fresh_state["pid"] != expected_pid or fresh_state["bounds"] != bounds or fresh_state["foregroundHwnd"] != hwnd:
+                                raise foreground_input.InputCancelled("target changed before second click")
+                            _check_point_not_covered(hwnd, expected_pid, x, y)
+                            monitor.check()
+                            foreground_input.click(x, y, monitor, "left")
+                            clicked.append([x, y])
+                            _FOREGROUND_CLICK_ID += 1
+                            click_events.append([_FOREGROUND_CLICK_ID, x, y, time.monotonic()])
+                            del click_events[:-50]
+                            publish_pointer_state({"active": [x, y], "click": [x, y], "click_id": _FOREGROUND_CLICK_ID, "finished": False})
+                    else:
+                        x, y = points[0]
+                        if drag_to is None:
+                            raise BridgeError("drag destination is missing")
+                        publish_pointer_state({"active": [x, y], "click": None, "click_id": _FOREGROUND_CLICK_ID, "finished": False})
+                        def validate_drag_target() -> None:
+                            state = _window_state(hwnd)
+                            if state["pid"] != expected_pid or state["bounds"] != bounds or state["foregroundHwnd"] != hwnd:
+                                raise foreground_input.InputCancelled("target changed during drag")
+                        validate_drag_target()
+                        _check_point_not_covered(hwnd, expected_pid, x, y)
+                        _check_point_not_covered(hwnd, expected_pid, drag_to[0], drag_to[1])
+                        monitor.check()
+                        def mark_drag_started() -> None:
+                            nonlocal drag_started
+                            drag_started = True
+                        def render_drag_position(px: int, py: int) -> None:
+                            publish_pointer_state({"active": [px, py], "click": None, "click_id": _FOREGROUND_CLICK_ID, "finished": False})
+                        foreground_input.drag(x, y, drag_to[0], drag_to[1], monitor, validate=validate_drag_target, position_observer=render_drag_position, started_observer=mark_drag_started)
+            except foreground_input.InputCancelled as exc:
+                reason = str(exc)
+            finally:
+                if monitor.last_human_event:
+                    kind, hx, hy = monitor.last_human_event
+                    human = {"kind": kind, "point": [hx, hy]}
+                final_active = list(drag_to) if action == "drag" and drag_started and drag_to else None
+                final = {"active": final_active, "click": clicked[-1] if clicked else None, "click_id": _FOREGROUND_CLICK_ID, "finished": True}
+                if human:
+                    final["human"] = human
+                publish_pointer_state(final)
+    except Exception as exc:
+        reason = reason or f"{type(exc).__name__}: {exc}"
+    finally:
+        if str(pointer_state) not in _ASYNC_POINTER_CLEANUP:
+            pointer_state.unlink(missing_ok=True)
+            pointer_state.with_suffix(pointer_state.suffix + ".tmp").unlink(missing_ok=True)
+    try:
+        after = _window_state(hwnd)
+    except Exception as exc:
+        after = {"unavailable": f"{type(exc).__name__}: {exc}"}
+        reason = reason or "input result collected but target state could not be read afterward"
+    result = {"ok": reason is None, "action": action, "clicked": clicked, "dragStarted": drag_started if action == "drag" else None, "failedIndex": len(clicked) if reason else None, "reason": reason, "targetBefore": before, "targetAfter": after, "injectionAccepted": bool(clicked) or drag_started, "effectVerified": False}
+    return result
+
+
 def _foreground_desktop(args: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(args.get("hwnd"), (str, int)) or isinstance(args.get("hwnd"), bool):
         raise BridgeError("hwnd must be an explicit decimal or hexadecimal window handle")
@@ -1291,7 +1507,7 @@ def _foreground_desktop(args: dict[str, Any]) -> dict[str, Any]:
     expected_bounds = args.get("expected_bounds")
     if not isinstance(expected_bounds, list) or len(expected_bounds) != 4 or any(isinstance(v, bool) or not isinstance(v, int) for v in expected_bounds):
         raise BridgeError("expected_bounds must be the four integer physical bounds from a recent observation")
-    if action not in {"screenshot", "click", "drag", "type", "keys", "scroll"}:
+    if action not in {"screenshot", "click", "drag", "click_batch", "type", "keys", "scroll"}:
         raise BridgeError("unsupported foreground action")
     before = _window_state(hwnd)
     if before["pid"] != expected_pid or before["bounds"] != expected_bounds:
@@ -1317,32 +1533,27 @@ def _foreground_desktop(args: dict[str, Any]) -> dict[str, Any]:
     target = ["-w", str(hwnd)]
     image_data = None
     if action == "screenshot":
-        fd, out_path = tempfile.mkstemp(prefix="codex-winapp-", suffix=".png")
-        os.close(fd)
         try:
-            os.unlink(out_path)
-            cmd = root + ["screenshot", *target, "--capture-screen", "--json", "-o", out_path]
-            output = _winapp_run(cmd)
-            png_path = Path(out_path)
-            if not png_path.is_file():
-                raise BridgeError(f"WinApp reported success but screenshot file is missing: {output}")
-            payload = png_path.read_bytes()
-            if len(payload) < 24 or payload[:8] != b"\x89PNG\r\n\x1a\n":
-                raise BridgeError("WinApp screenshot is not a valid PNG")
-            width, height = struct.unpack(">II", payload[16:24])
-            image_data = payload
-        finally:
-            try:
-                os.unlink(out_path)
-            except OSError:
-                pass
+            from PIL import ImageGrab
+            from io import BytesIO
+            observation_image = ImageGrab.grab(bbox=(left, top, right, bottom), all_screens=True)
+            width, height = observation_image.size
+            output = BytesIO()
+            observation_image.save(output, format="PNG")
+            image_data = output.getvalue()
+        except Exception as exc:
+            raise BridgeError(f"in-process screenshot capture failed: {type(exc).__name__}: {exc}") from exc
         after = _window_state(hwnd)
         expected_size = [right - left, bottom - top]
         if after["pid"] != before["pid"] or after["bounds"] != before["bounds"] or after["foregroundHwnd"] != hwnd:
             raise BridgeError("target PID, geometry, or foreground changed during screenshot; discard this capture and re-observe")
         if [width, height] != expected_size:
             raise BridgeError(f"screen crop dimensions {width}x{height} do not match target bounds {expected_size[0]}x{expected_size[1]}; coordinates are unavailable")
-        return {"ok": True, "action": action, "target": after, "screenBounds": after["bounds"], "png": image_data, "width": width, "height": height, "effectVerified": False}
+        screenshot_id = uuid.uuid4().hex
+        _FOREGROUND_OBSERVATIONS[screenshot_id] = (observation_image.copy(), tuple(before["bounds"]), before["pid"], hwnd, time.monotonic() + 30.0)
+        while len(_FOREGROUND_OBSERVATIONS) > 8:
+            _FOREGROUND_OBSERVATIONS.popitem(last=False)
+        return {"ok": True, "action": action, "target": after, "screenBounds": after["bounds"], "screenshotId": screenshot_id, "png": image_data, "width": width, "height": height, "effectVerified": False}
 
     if action == "click":
         px, py = point("x", "y")
@@ -1350,17 +1561,40 @@ def _foreground_desktop(args: dict[str, Any]) -> dict[str, Any]:
         button = args.get("button", "left")
         if button not in {"left", "right", "double"}:
             raise BridgeError("button must be left, right, or double")
-        cmd = root + ["click", "--at", f"{px},{py}", *target]
-        if button == "right":
-            cmd.append("--right")
-        elif button == "double":
-            cmd.append("--double")
+        return _foreground_coordinate_input(hwnd, expected_pid, before, [(px, py)], action, args, button=button)
     elif action == "drag":
         px, py = point("x", "y")
         tx, ty = point("to_x", "to_y")
         _check_point_not_covered(hwnd, expected_pid, px, py)
         _check_point_not_covered(hwnd, expected_pid, tx, ty)
-        cmd = root + ["drag", f"{px},{py}", f"{tx},{ty}", *target]
+        return _foreground_coordinate_input(hwnd, expected_pid, before, [(px, py)], action, args, button="left", drag_to=(tx, ty))
+    elif action == "click_batch":
+        raw_points = args.get("points")
+        if not isinstance(raw_points, list) or not 1 <= len(raw_points) <= 50:
+            raise BridgeError("click_batch points must contain 1 to 50 [x,y] coordinate pairs")
+        points: list[tuple[int, int]] = []
+        for i, pair in enumerate(raw_points):
+            if not isinstance(pair, list) or len(pair) != 2 or any(isinstance(v, bool) or not isinstance(v, int) for v in pair):
+                raise BridgeError(f"points[{i}] must be an integer [x,y] pair")
+            x, y = pair
+            if not (left <= x < right and top <= y < bottom):
+                raise BridgeError(f"points[{i}] lies outside target bounds {before['bounds']}")
+            points.append((x, y))
+        screenshot_id = args.get("screenshot_id")
+        observation = _FOREGROUND_OBSERVATIONS.get(screenshot_id) if isinstance(screenshot_id, str) else None
+        if observation is None:
+            raise BridgeError("click_batch requires a recent screenshotId from foreground_desktop screenshot")
+        if observation[4] < time.monotonic():
+            _FOREGROUND_OBSERVATIONS.pop(screenshot_id, None)
+            raise BridgeError("screenshotId expired; take a fresh screenshot")
+        if observation[1:4] != (tuple(before["bounds"]), before["pid"], hwnd):
+            raise BridgeError("screenshotId belongs to a different HWND, PID, or geometry")
+        _FOREGROUND_OBSERVATIONS.pop(screenshot_id, None)
+        interval_ms = _int_arg(args, "interval_ms", 0, 0, 500)
+        button = args.get("button", "left")
+        if button not in {"left", "right"}:
+            raise BridgeError("click_batch button must be left or right")
+        return _foreground_coordinate_input(hwnd, expected_pid, before, points, action, args, observation=observation, interval_ms=interval_ms, button=button)
     elif action == "type":
         value = args.get("text")
         if not isinstance(value, str) or not value or len(value) > 4000:
@@ -1387,8 +1621,9 @@ def _foreground_desktop(args: dict[str, Any]) -> dict[str, Any]:
                 raise BridgeError("scroll needs direction up/down/left/right or a non-zero wheel value")
             cmd += ["--direction", direction]
 
-    with _foreground_guard(True) as abort_file:
-        output = _winapp_run(cmd, abort_file=abort_file)
+    with foreground_input.mutex_lease():
+        with _foreground_guard(True) as abort_file:
+            output = _winapp_run(cmd, abort_file=abort_file)
     after = _window_state(hwnd)
     if after["pid"] != before["pid"]:
         raise BridgeError("target HWND changed process during action")
