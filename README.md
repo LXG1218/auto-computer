@@ -65,72 +65,72 @@ cd auto-computer
 - 新安装可用 `-HomeDir 'E:\Tools\AutoComputer'` 指定项目目录。升级沿用实际安装目录，保留原有适配、令牌、登录配置和本机规则，并接收本次发布随附的通用软件技巧。
 - 安装器末尾会运行环境自检，独立排障可以执行 `.\setup-auth.ps1 --check`。只有需要操作日常已登录的标签页时才需要配对扩展，已配对的浏览器可继续使用。
 
-## Auto Computer 把常用的 Windows 操作连成一个流程
+## 四个项目的应用场景对比
 
-桌面控件、截图、鼠标键盘、浏览器和文件整理都能用。Auto Computer 会优先使用控件、网页结构和文件直读，让更多步骤在后台完成。同一份任务可以先抓网页、再核对表格，最后填写桌面软件，有需要时短暂借用前台。
+**✓ 支持　△ 有条件或实验功能　× 项目公开入口未覆盖**
 
-| Windows 任务 | **Auto Computer** | dsh-computer-use-win | jason-skill | Codex Computer Use |
+### 平台与桌面
+
+| 应用场景 | **Auto Computer v1.6.0** | dsh-computer-use-win v0.6.4 | jason-skill 0.3.0-draft | Codex Computer Use |
 | :--- | :--- | :--- | :--- | :--- |
-| 找窗口、读控件、点击和输入 | **按进程找窗口、按控件筛选、后台填写。** 自绘界面可用 OCR 或坐标，稳定点击点可一次提交，由本机逐点复核。 | 桌面控件、OCR、截图和输入 | 使用 agent-desktop 处理窗口及桌面操作 | 从截图或可访问控件定位并操作桌面 |
-| 读取网页、填写表单 | **公开多页一次读取，按字段返回。** 配对后也能处理日常 Chrome / Edge 已登录标签页。 | 默认使用专用浏览器，可在后台操作网页 | 使用 agent-browser 执行浏览器工作流 | 可在浏览器窗口中执行桌面操作 |
-| 处理文件、核对业务表格 | **直接对账 CSV / Excel，按商品编号等字段批量更新 CSV。** 支持非首行表头，写前备份，写后核验。 | 可操作桌面中的目标软件 | 提供文件整理和核验工作流 | 可通过打开的应用读写文件或表格 |
-| 跨网页、文件和桌面完成任务 | **一次安装交付 Skill、MCP 和 CLI。** 在同一流程中复用浏览器授权、软件控件适配和本机规则。 | 以 DeepSeek Harness 插件和 Windows MCP 为入口 | 通过 Codex Skill 串接文件、浏览器与桌面工具 | 通过 Codex 自带的桌面交互入口使用 |
+| Windows 原生桌面 | ✓ | ✓ | ✓ | ✓ |
+| macOS 原生桌面 | × | × | ✓ | ✓ |
+| 后台定位应用窗口 | ✓ | ✓ | ✓ | ✓ |
+| 桌面截图、鼠标点击和键盘输入 | ✓ | ✓ | ✓ | ✓ |
+| 后台读取控件与直接填写 | ✓ | ✓ | ✓ 无障碍控件 | △ 无障碍路径 |
+| 桌面专用 OCR 文字识别 | ✓ | ✓ | × | × |
+| 同窗多个已确认动作一次提交 | ✓ | ✓ | ✓ | × |
+| 屏幕边缘接管提示与 Esc 急停 | ✓ | ✓ | × | × |
+| 项目提供 Windows 虚拟机操作 | × | ✓ 本机 Hyper-V | × | × |
+| 项目提供 macOS 虚拟桌面 | × | × | △ Apple Silicon | × |
 
-对比范围为各项目公开交付的 Windows 路线。[DSH 文档](https://github.com/Yu-tao-Li/dsh-computer-use-win) · [Jason Skill 文档](https://github.com/13jiason13/jason-skill) · [Codex Computer Use 说明](https://help.openai.com/en/articles/20001510-manage-browser-and-computer-use-in-your-enterprise-workspace)
+### 网页与浏览器
 
-## Windows 上的实测
+| 应用场景 | **Auto Computer v1.6.0** | dsh-computer-use-win v0.6.4 | jason-skill 0.3.0-draft | Codex Computer Use |
+| :--- | :--- | :--- | :--- | :--- |
+| 网页界面点击、输入与填表 | ✓ | ✓ | ✓ | ✓ |
+| 按网页结构（DOM）读取与填表 | ✓ | ✓ | ✓ 配套浏览器 | × |
+| 专用无头浏览器运行 | ✓ | ✓ | ✓ 配套浏览器 | × |
+| 复用日常已登录标签页（结构化） | ✓ 扩展授权 | △ 实验功能 | △ 配套连接 | × |
+| 一次请求读取多个公开网址 | ✓ | × | △ 命令批处理 | × |
 
-### 后台读取控件状态
+### 文件、数据与接入
 
-保持同一个 WinForms 测试窗在后台，读取状态字段 `Status: Ready for review`。预热后各调用 5 次。
+| 应用场景 | **Auto Computer v1.6.0** | dsh-computer-use-win v0.6.4 | jason-skill 0.3.0-draft | Codex Computer Use |
+| :--- | :--- | :--- | :--- | :--- |
+| 在图形文件管理器内整理文件 | ✓ | ✓ | ✓ | ✓ |
+| 本地文件直接查找和整理 | ✓ | × | ✓ 文件工作流 | × |
+| CSV / Excel 按业务字段直接对账 | ✓ | × | × | × |
+| 批量修改 CSV，执行前备份并读回 | ✓ | × | × | × |
+| 按模板批量合成与排版图片 | ✓ | × | × | × |
+| 接入独立 stdio MCP 客户端 | ✓ | ✓ | △ 配套驱动 MCP | × |
+| 本机控件适配规则随升级保留 | ✓ | × | × | × |
 
-| 操作路径 | 成功读到状态 | 单次调用中位数 |
-| :--- | ---: | ---: |
-| **Auto Computer v1.6.0 · UIA 定向读取** | **5/5** | **64 ms** |
-| Codex Computer Use · 后台无障碍文本 | 0/5 | 无成功样本 |
+对照范围是各项目及其文档要求的配套工具。Codex Computer Use 可以通过图形界面操作浏览器和文件，本表的 DOM 与文件专用入口只看 Computer Use 自身。[Auto Computer 工具说明](./skill/auto-computer/references/tool-routes.md) · [DSH v0.6.4](https://github.com/Yu-tao-Li/dsh-computer-use-win/blob/v0.6.4/README.md) · [Jason Skill](https://github.com/13jiason13/jason-skill) · [Codex Computer Use](https://help.openai.com/en/articles/20001510-manage-browser-and-computer-use-in-your-enterprise-workspace)
 
-Auto Computer 的单次返回文本按字符估算约 **104 Token**。Codex Computer Use 在这个测试窗的无障碍文本路径未读到目标状态。
+## 各场景的速度和 Token 实测
 
-### 前台截取同一个窗口
+同一台 Windows 11 ARM64 电脑、同一个合成测试窗或本地测试页。耗时为预热后中位数。文本 Token 估算衡量工具返回量，按 ASCII 字符 ÷ 4、其他字符 ÷ 1.5 计算。
 
-测试窗置于前台后，两边都抓取到了可以读出同一状态的窗口截图。预热后交替调用各 5 次。
+| 应用场景 | **Auto Computer v1.6.0** | dsh-computer-use-win v0.6.4 | jason-skill 0.3.0-draft | Codex Computer Use |
+| :--- | :--- | :--- | :--- | :--- |
+| **后台定位同一窗口** · 各测 9 次 | **2.69 ms** | 7.77 ms | 76.06 ms | 11.78 ms |
+| **后台读取同一状态字段** · 各测 5 次 | **62 ms** · 5/5 · **约 104 文本 Token** · 单个控件 | 132 ms · 5/5 · 约 198 文本 Token · 单个控件 | 150.66 ms · 5/5 · 约 457 文本 Token · 窗口控件快照 | 0/5 · 这个测试窗未返回可用的无障碍状态 |
+| **前台截取同一个窗口** · 各测 5 次 | **68 ms** · 1 张图 | 74.98 ms · 1 张图 | 280.34 ms · 1 张图 | 3,116 ms · 1 张图 |
+| **无头网页读取同一字段** · 各测 5 次 | **3.84 ms** · **约 14 文本 Token** · 定向读取 | 4.04 ms · 约 220 文本 Token · 网页无障碍概要与元数据 | 47.62 ms · 约 96 文本 Token · 定向读取与元数据 | × 该桌面功能无无头 DOM 入口 |
+| **直接查找文件并对账两份 CSV** · 测 7 次 | **80.1 ms** · **约 522 文本 Token** | × 无此专用对账入口 | × 无此专用对账入口 | × 无此专用对账入口 |
 
-![Windows 同窗截图中位数。Auto Computer v1.6.0 为 68 毫秒，Codex Computer Use 为 3116 毫秒。](./docs/media/windows-foreground-capture-benchmark.png)
-
-这组实测中 **Auto Computer 为 68 ms，Codex Computer Use 为 3,116 ms（3.12 秒）**。两边每次各返回一张截图。该数据覆盖截图返回这一步。完整任务还包括看图判断、下一次输入和复核，图片 Token 由宿主与模型决定。
-
-<details>
-<summary>查看四个工具只定位窗口的复测</summary>
-
-四个入口预热后，轮换顺序各调用 9 次。都找到同一个 WinForms 测试窗口。耗时只覆盖定位，截止到工具返回。
-
-| 工具 | 复测入口 | 定位中位数 |
-| :--- | :--- | ---: |
-| **Auto Computer v1.6.0** | 常驻 MCP 按进程名定向查找 | **2.69 ms** |
-| dsh-computer-use-win v0.6.4 | 常驻 MCP 枚举可见窗口，在本机匹配标题 | 7.77 ms |
-| jason-skill 0.3.0-draft | agent-desktop 1.3.1 常驻 MCP 按应用名查找 | 76.06 ms |
-| Codex Computer Use | `sky.list_windows()` 枚举可操作窗口，在本机匹配标题 | 11.78 ms |
-
-Jason 同机改用每次单独启动的 CLI 时为 90.74 ms。DSH 的原始列表体积随桌面窗口数量变化，最终只需把匹配结果交给 Agent。本表仅统计定位调用耗时。模型任务 Token 需要另外按相同输入、输出和宿主实测。[agent-desktop 常驻 MCP 说明](https://github.com/vercel-labs/agent-desktop/blob/v1.3.1/README.md)
-
-</details>
-
-<details>
-<summary>查看早期三项目、10 场景对照的存档</summary>
-
-原表记录了 6 个网页场景与 4 个桌面场景，使用 Auto Computer v1.3.0 架构，并记录了当时的工具加载方式和按字符估算的返回量。完整旧表和实验口径保留在对应历史提交。[三项目原始记录](https://github.com/LXG1218/auto-computer/blob/5e7f2cd8a7fcb93f88aa83ac478fc41fdf84e67b/README.md#L81)
-
-</details>
-
-### Auto Computer v1.6.0 文件和表格实测
-
-查找 16 份文本中的关键词，再对账两份各 500 行的 CSV。预热后各跑 7 次，`run_task.py batch` 一次完成两步，中位数 **80.1 ms**，工具返回约 **522 Token**。分开调用的中位数为 143.0 ms，返回约 500 Token。这个例子节省了一次工具往返和进程启动，合并后的文本略大。
+窗口定位只比较耗时，各工具的枚举范围不同。前台截图只计单帧返回，图片 Token 由宿主和模型计量。整项任务的模型用量还取决于结果筛选、提示、图片和缓存。
 
 <details>
-<summary>查看其他项目的公开测量口径</summary>
+<summary>查看测试过程和早期对照</summary>
 
-- Jason Skill 在 macOS 比较 Cua Driver 和 agent-desktop，按钮任务的中位数分别为 0.4934 秒和 1.5125 秒。[原始基准](https://github.com/13jiason13/jason-skill/blob/main/jason-skill-0.3.0-draft/skills/jason-skill/references/benchmark.md)
-- DSH 项目展示过一次 10 步、41 秒的浏览器操作，并报告 v0.6.4 默认按需加载时初始工具入口为 703 字符。耗时来自演示实例，字符数衡量工具定义体积。[浏览器演示](https://github.com/Yu-tao-Li/dsh-computer-use-win/blob/main/README.en.md#interface-tour) · [更新记录](https://github.com/Yu-tao-Li/dsh-computer-use-win/blob/main/CHANGELOG.md)
+- **窗口定位** · Auto Computer 用常驻 MCP 按进程查找。DSH 用常驻 MCP 枚举后匹配。Jason 用 agent-desktop 1.3.1 常驻 MCP 按应用查找。Codex Computer Use 用 `sky.list_windows()`。Jason 同机改用逐次启动 CLI 时为 90.74 ms。[agent-desktop MCP 文档](https://github.com/vercel-labs/agent-desktop/blob/v1.3.1/README.md)
+- **后台读状态** · 目标为 WinForms 窗口里的 `Status: Ready for review`。Auto Computer 和 DSH 根据状态标签查找一个控件。Jason 读取同一窗口的紧凑控件快照，包含其他控件。Codex Computer Use 尝试无障碍文本读取，未取得该字段。
+- **前台截图** · 使用同一个 WinForms 测试窗口和状态内容，工具各返回一组可核对的窗口截图。测的是发起工具调用至单张截图返回的时间。
+- **无头网页** · 复用已打开的隔离浏览器标签。三者分别使用常驻 MCP，读回同一个本地测试页的 `LOTUS-731`。Auto Computer 调用 `run_actions` 按选择器读文本，DSH 读取页面无障碍概要，Jason 使用 agent-browser 0.43.0 按选择器取可见文本。启动浏览器和打开页面在计时之外。
+- **文件与 CSV** · 查找 16 份文本中的关键词，再对账两份各 500 行的 CSV。Auto Computer 用 `run_task.py batch` 一次完成两步。分开调用的中位数为 143.0 ms，返回约 500 文本 Token。
+- **早期三项目、10 场景记录** · 原表覆盖 6 个网页场景和 4 个桌面场景，使用 Auto Computer v1.3.0 架构。原版本、耗时、工具次数和估算口径见 [历史对照](https://github.com/LXG1218/auto-computer/blob/5e7f2cd8a7fcb93f88aa83ac478fc41fdf84e67b/README.md#L81)。
 
 </details>
 
