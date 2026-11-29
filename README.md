@@ -78,52 +78,49 @@ cd auto-computer
 
 对比范围为各项目公开交付的 Windows 路线。[DSH 文档](https://github.com/Yu-tao-Li/dsh-computer-use-win) · [Jason Skill 文档](https://github.com/13jiason13/jason-skill) · [Codex Computer Use 说明](https://help.openai.com/en/articles/20001510-manage-browser-and-computer-use-in-your-enterprise-workspace)
 
-## 速度和 Token 效率
+## Windows 上的实测
 
-### Windows 后台对比
+### 后台读取控件状态
 
-#### 四项目同机定位窗口
+保持同一个 WinForms 测试窗在后台，读取状态字段 `Status: Ready for review`。预热后各调用 5 次。
 
-在同一台 Windows 11 ARM64 上，四个工具都找到了同一个 WinForms 测试窗口。**Auto Computer v1.6.0 在这个场景的耗时最短，原始返回文本也最少**，中位数 **2.85 ms**、约 **80 Token**。
+| 操作路径 | 成功读到状态 | 单次调用中位数 |
+| :--- | ---: | ---: |
+| **Auto Computer v1.6.0 · UIA 定向读取** | **5/5** | **64 ms** |
+| Codex Computer Use · 后台无障碍文本 | 0/5 | 无成功样本 |
 
-![窗口定位耗时与返回文本。Auto Computer 2.85 ms、约80 Token。dsh-computer-use-win 8.16 ms、约2455 Token。jason-skill 94.91 ms、约88 Token。Codex Computer Use 12.09 ms、约249 Token。](./docs/media/window-lookup-benchmark.png)
+Auto Computer 的单次返回文本按字符估算约 **104 Token**。Codex Computer Use 在这个测试窗的无障碍文本路径未读到目标状态。
 
-- 预热后按轮换顺序各测 9 次。Auto Computer 和 DSH 使用常驻 stdio MCP。Jason Skill 使用其 0.3.0-draft 选用的 Windows ARM64 agent-desktop 1.3.1 CLI，计入每次命令启动耗时。Codex Computer Use 调用 `sky.list_windows()`。
-- Auto Computer 和 Jason 按进程或应用定向查找。DSH 查询至多 50 个可见窗口，Codex Computer Use 查询可操作窗口，两者在本机匹配目标。Token 估算使用原始工具结果的紧凑 JSON，ASCII 字符 ÷ 4，其余字符 ÷ 1.5。该图衡量一次窗口定位调用的耗时和文本量。模型总用量还取决于提示、结果筛选及是否使用截图。
+### 前台截取同一个窗口
 
-#### 后台读取状态字段
+测试窗置于前台后，两边都抓取到了可以读出同一状态的窗口截图。预热后交替调用各 5 次。
 
-保持 WinForms 测试窗在后台，读取状态字段 `Status: Ready for review`。预热后各调用 5 次，保持焦点在原窗口。
+![Windows 同窗截图中位数。Auto Computer v1.6.0 为 68 毫秒，Codex Computer Use 为 3116 毫秒。](./docs/media/windows-foreground-capture-benchmark.png)
 
-| 方式 | 读到目标状态 | 单次调用中位数 | 返回量 |
-| :--- | ---: | ---: | :--- |
-| **Auto Computer v1.6.0 · UIA 定向读控件** | **5/5** | **64 ms** | **约 104 文本 Token** |
-| Codex Computer Use · 无障碍文本 | 0/5 | 无成功样本 | 该测试窗没有返回可用无障碍文本 |
+这组实测中 **Auto Computer 为 68 ms，Codex Computer Use 为 3,116 ms（3.12 秒）**。两边每次各返回一张截图。该数据覆盖截图返回这一步。完整任务还包括看图判断、下一次输入和复核，图片 Token 由宿主与模型决定。
 
-结果衡量这一窗口、这一字段。后台定位窗口的能力见上方四项目图。
+<details>
+<summary>查看四个工具只定位窗口的复测</summary>
 
-### Windows 前台对比 · 截图读状态
+四个入口预热后，轮换顺序各调用 9 次。都找到同一个 WinForms 测试窗口。耗时只覆盖定位，截止到工具返回。
 
-把同一个合成测试窗置于前台。两边都从同一个窗口取得截图，画面中可读到相同的状态。预热后交替调用各 5 次，统计从工具发起到截图返回的中位数。
+| 工具 | 复测入口 | 定位中位数 |
+| :--- | :--- | ---: |
+| **Auto Computer v1.6.0** | 常驻 MCP 按进程名定向查找 | **2.69 ms** |
+| dsh-computer-use-win v0.6.4 | 常驻 MCP 枚举可见窗口，在本机匹配标题 | 7.77 ms |
+| jason-skill 0.3.0-draft | agent-desktop 1.3.1 常驻 MCP 按应用名查找 | 76.06 ms |
+| Codex Computer Use | `sky.list_windows()` 枚举可操作窗口，在本机匹配标题 | 11.78 ms |
 
-| 方式 | 单次截图中位数 | 这一步的返回 |
-| :--- | ---: | :--- |
-| **Auto Computer v1.6.0 · 前台窗口截图** | **68 ms** | 1 张窗口截图 |
-| Codex Computer Use · Windows 视觉截图 | **3.12 秒** | 1 张窗口截图 |
+Jason 同机改用每次单独启动的 CLI 时为 90.74 ms。DSH 的原始列表体积随桌面窗口数量变化，最终只需把匹配结果交给 Agent。本表仅统计定位调用耗时。模型任务 Token 需要另外按相同输入、输出和宿主实测。[agent-desktop 常驻 MCP 说明](https://github.com/vercel-labs/agent-desktop/blob/v1.3.1/README.md)
 
-这一组体现的是 Windows 视觉操作拿到一帧的时间。模型看图判断、点击或输入、后续重截图都会再占用任务时间。两边实际的图片 Token 取决于 Agent 和模型的图像计费口径。
+</details>
 
-### 三项目同机对比 · 10 个网页和桌面场景（历史记录）
+<details>
+<summary>查看早期三项目、10 场景对照的存档</summary>
 
-这组原始 Windows 11 ARM64 记录覆盖 6 个网页场景和 4 个桌面场景，包括取字段、填写、查列表、定位窗口和读回。指标适用于当时的版本与工具加载配置。新版的同条件测量见上面的四项目实测图。[原始对比记录](https://github.com/LXG1218/auto-computer/blob/5e7f2cd8a7fcb93f88aa83ac478fc41fdf84e67b/README.md#L81)
+原表记录了 6 个网页场景与 4 个桌面场景，使用 Auto Computer v1.3.0 架构，并记录了当时的工具加载方式和按字符估算的返回量。完整旧表和实验口径保留在对应历史提交。[三项目原始记录](https://github.com/LXG1218/auto-computer/blob/5e7f2cd8a7fcb93f88aa83ac478fc41fdf84e67b/README.md#L81)
 
-| 当时测试的项目 | 10 场景总耗时 | 平均耗时 | 工具调用 | 静态上下文 | 动态总量 |
-| :--- | ---: | ---: | ---: | ---: | ---: |
-| **Auto Computer（v1.3.0 架构）** | **1,285.8 ms** | **128.6 ms** | **11 次** | **约 1,812 Token** | **5,342 Token** |
-| dsh-computer-use-win v0.6.4 | 5,344.9 ms | 534.5 ms | 17 次 | 约 7,796 Token | 9,619 Token |
-| jason-skill 0.3.0-draft | 12,968.8 ms | 1,296.9 ms | 14 次 | 约 1,822 Token | 6,278 Token |
-
-v1.6.0 继续支持公开网页取字段、表单动作、列表读取、桌面窗口定位与控件读回，并新增同窗批量点击。历史数字来自上述原记录，完整的 10 场景时延和 Token 需要原始任务样例和执行脚本才能按同一口径重测。DSH 0.6.4 在 DeepSeek Harness 默认按需加载工具，独立 MCP 的配置可以不同。[DSH v0.6.4 发布说明](https://github.com/Yu-tao-Li/dsh-computer-use-win/releases/tag/v0.6.4)
+</details>
 
 ### Auto Computer v1.6.0 文件和表格实测
 
