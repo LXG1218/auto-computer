@@ -562,22 +562,33 @@ def _reconnect(
         target = f"--cdp=extension://{_browser_name(browser)}/{profile}"
     node = os.environ.get("AUTO_COMPUTER_NODE") or "node"
     attach_diag = ""
+    attached = None
+    proc = None
     try:
-        proc = subprocess.run(
-            [node, str(CLI), "attach", target, f"--session={session}", "--no-tab-group"],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=40,
-            env=env,
-        )
-        raw_out = "\n".join(
-            ln.strip() for ln in ((proc.stderr or "") + "\n" + (proc.stdout or "")).splitlines()
-            if ln.strip() and "TOKEN" not in ln.upper() and token not in ln
-        )
-        attach_diag = raw_out[-240:] if raw_out else ""
+        for attempt in range(2):
+            proc = subprocess.run(
+                [node, str(CLI), "attach", target, f"--session={session}", "--no-tab-group"],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=40,
+                env=env,
+            )
+            raw_out = "\n".join(
+                ln.strip() for ln in ((proc.stderr or "") + "\n" + (proc.stdout or "")).splitlines()
+                if ln.strip() and "TOKEN" not in ln.upper() and token not in ln
+            )
+            attach_diag = raw_out[-240:] if raw_out else ""
+            try:
+                attached = _find_session(_cli_list(), session, browser, profile)
+            except Exception:
+                attached = None
+            # Retry only a failed attach with no registered session. Never retry
+            # when attach succeeded or may already have attached the profile.
+            if proc.returncode == 0 or attached or attempt == 1:
+                break
     except subprocess.TimeoutExpired:
         after = _window_snapshot(browser_exe)
         foreground_check, caption_preserved = _foreground_result(before, after)
@@ -590,19 +601,15 @@ def _reconnect(
         }
     after = _window_snapshot(browser_exe)
     foreground_check, caption_preserved = _foreground_result(before, after)
-    try:
-        data = _cli_list()
-        attached = _find_session(data, session, browser, profile)
-        session_verified = bool(
-            proc.returncode == 0
-            and attached
-            and not attached.get("conflict")
-            and attached.get("status") == "open"
-            and attached.get("attached")
-            and attached.get("compatible")
-        )
-    except Exception:
-        session_verified = False
+    session_verified = bool(
+        proc is not None
+        and proc.returncode == 0
+        and attached
+        and not attached.get("conflict")
+        and attached.get("status") == "open"
+        and attached.get("attached")
+        and attached.get("compatible")
+    )
     error = None
     fg_ok = (not strict_foreground) or (foreground_check == "preserved" and caption_preserved is not False)
     if proc.returncode != 0:
@@ -627,6 +634,7 @@ def _reconnect(
         "profile": profile,
         "session": session,
         "output_suppressed": True,
+        "attach_attempts": attempt + 1,
         **({"error": error} if error else {}),
     }
 
@@ -665,7 +673,7 @@ def _detach(
     session: str,
     *,
     detach_all: bool = False,
-    close_blank_tabs: bool = True,
+    close_blank_tabs: bool = False,
 ) -> dict[str, Any]:
     data = _cli_list()
     open_sessions = _open_browser_sessions(data, browser)

@@ -81,6 +81,27 @@ class BrowserSessionProfileTests(unittest.TestCase):
                 self.assertEqual([], res["blockers"])
                 self.assertFalse(res["supports_native_background_flag"])
 
+    def test_reconnect_retries_one_failed_attach_only_when_session_is_absent(self):
+        browser = "edge"
+        profile = "Default"
+        name = session._default_session(browser, profile)
+        status = {"session_reusable": False, "can_reconnect_in_background": True}
+        open_data = {"browsers": [{"name": name, "browserType": "msedge", "status": "open", "attached": True, "compatible": True}]}
+        with (
+            mock.patch.object(session, "_token_source", return_value=("A" * 43, "dpapi_file")),
+            mock.patch.object(session, "_browser_exe", return_value="msedge.exe"),
+            mock.patch.object(session, "_window_snapshot", return_value=None),
+            mock.patch.object(session, "_cli_list", side_effect=[{"browsers": []}, open_data]),
+            mock.patch.object(session.subprocess, "run", side_effect=[
+                mock.Mock(returncode=1, stderr="temporary attach error", stdout=""),
+                mock.Mock(returncode=0, stderr="", stdout=""),
+            ]) as run,
+        ):
+            result = session._reconnect(browser, profile, name, status=status)
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(2, result["attach_attempts"])
+        self.assertEqual(2, run.call_count)
+
     def test_cli_env_injects_ipv4first(self):
         with mock.patch.dict(os.environ, {"NODE_OPTIONS": "--max-old-space-size=512"}, clear=False):
             env = session._cli_env()
@@ -104,22 +125,19 @@ class BrowserSessionProfileTests(unittest.TestCase):
             self.assertTrue(res2["ok"])
             self.assertTrue(res2["already_detached"])
 
-    def test_detach_closes_blank_extension_tabs_and_handles_auto_closed_session(self):
+    def test_detach_does_not_close_unowned_blank_tabs(self):
         open_data = {"browsers": [{"name": "auto-computer-edge-default", "browserType": "msedge", "status": "open", "attached": True, "compatible": True}]}
         empty_data = {"browsers": []}
-        run_results = [
-            mock.Mock(returncode=0, stdout='{"closed":1}', stderr=""),
-            mock.Mock(returncode=1, stdout="", stderr="session closed"),
-        ]
+        run_results = [mock.Mock(returncode=0, stdout="", stderr="")]
         with (
             mock.patch.object(session, "_cli_list", side_effect=[open_data, empty_data]),
             mock.patch.object(session.subprocess, "run", side_effect=run_results) as run_mock,
         ):
             res = session._detach("edge", "Default", "auto-computer-edge-default")
             self.assertTrue(res["ok"], msg=res)
-            self.assertEqual(1, res["closed_blank_tabs"])
+            self.assertEqual(0, res["closed_blank_tabs"])
             self.assertEqual(["auto-computer-edge-default"], res["detached"])
-            self.assertEqual(2, run_mock.call_count)
+            self.assertEqual(1, run_mock.call_count)
 
         custom_open = {"browsers": [{"name": "my-custom-edge", "browserType": "msedge", "status": "open", "attached": True, "compatible": True}]}
         with (

@@ -23,8 +23,84 @@ class BrowserTaskTests(unittest.TestCase):
         self.assertIn("x'; throw 1; //", code)
         self.assertNotIn("eval(", code)
 
+    def test_open_site_navigates_only_the_single_blank_page(self):
+        code = browser_task._task_code("https://shop.example/orders", [], False, open_site=True)
+        harness = r"""
+const fn = eval('(' + process.argv[1] + ')');
+const makePage = (initial) => {
+  let current = initial, navigations = 0;
+  const p = {
+    url: () => current, isClosed: () => false,
+    goto: async (url) => { navigations++; current = url; },
+    title: async () => 'Orders',
+    locator: () => ({ innerText: async () => '' }),
+  };
+  p.context = () => ({ pages: () => pages });
+  const pages = [p];
+  return { p, pages, navigations: () => navigations };
+};
+(async () => {
+  const blank = makePage('about:blank');
+  const moved = await fn(blank.p);
+  const other = makePage('about:blank');
+  const conversation = { url: () => 'https://chat.example/c/42', isClosed: () => false };
+  other.pages.push(conversation);
+  const refused = await fn(other.p);
+  const slash = makePage('https://chat.example/c/42/');
+  const wrongConversation = await fn(slash.p);
+  process.stdout.write(JSON.stringify({ moved, navigations: blank.navigations(), refused, refusedNavigations: other.navigations(), wrongConversation }));
+})();
+"""
+        proc = subprocess.run(["node", "-e", harness, code], capture_output=True, text=True, encoding="utf-8", timeout=15, check=True)
+        payload = json.loads(proc.stdout)
+        self.assertTrue(payload["moved"]["ok"], payload)
+        self.assertEqual("https://shop.example/orders", payload["moved"]["verified_url"])
+        self.assertEqual(1, payload["navigations"])
+        self.assertFalse(payload["refused"]["ok"])
+        self.assertEqual("target_tab_unavailable", payload["refused"]["reason"])
+        self.assertEqual(0, payload["refusedNavigations"])
+        self.assertFalse(payload["wrongConversation"]["ok"])
+        self.assertEqual("target_tab_unavailable", payload["wrongConversation"]["reason"])
+
     def test_run_code_result_accepts_cli_raw_json_fixture(self):
         self.assertEqual({"ok": True, "verified_url": "https://shop.example/"}, browser_task._run_code_result('{"ok":true,"verified_url":"https://shop.example/"}'))
+
+    def test_open_site_is_explicit_and_navigation_runs_before_actions(self):
+        self.assertFalse(browser_task._validate({"url": "https://shop.example/"})["open_site"])
+        with (
+            mock.patch.object(browser_task, "_cli_version", return_value=(0, 1, 25)),
+            mock.patch.object(browser_task.sessions, "_status", return_value={"can_reconnect_in_background": True, "supports_native_background_flag": True, "blockers": []}),
+            mock.patch.object(browser_task.sessions, "_reconnect", return_value={"ok": True, "session_verified": True}),
+            mock.patch.object(browser_task.sessions, "_detach", return_value={"ok": True}),
+            mock.patch.object(browser_task, "_command", side_effect=[
+                '{"ok":true,"available":true,"verified_url":"https://shop.example/orders","target_tab_verified":true,"active_tab_verified":true,"steps":[]}',
+                '{"ok":true,"available":true,"verified_url":"https://shop.example/orders","target_tab_verified":true,"active_tab_verified":true,"steps":[{"op":"click","ok":true}]}',
+            ]) as command,
+        ):
+            result = browser_task.run_task({"url": "https://shop.example/orders", "open_site": True, "actions": [{"op": "click", "selector": "#refresh"}], "read_summary": False})
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(2, command.call_count)
+        navigation_code = command.call_args_list[0].args[3]
+        action_code = command.call_args_list[1].args[3]
+        self.assertIn("\"open_site\":true", navigation_code)
+        self.assertIn("\"actions\":[]", navigation_code)
+        self.assertIn("\"open_site\":false", action_code)
+        self.assertIn("\"op\":\"click\"", action_code)
+
+    def test_open_site_failure_returns_handoff_without_running_actions(self):
+        with (
+            mock.patch.object(browser_task, "_cli_version", return_value=(0, 1, 25)),
+            mock.patch.object(browser_task.sessions, "_status", return_value={"can_reconnect_in_background": True, "supports_native_background_flag": True, "blockers": []}),
+            mock.patch.object(browser_task.sessions, "_reconnect", return_value={"ok": True, "session_verified": True}),
+            mock.patch.object(browser_task.sessions, "_detach", return_value={"ok": True}),
+            mock.patch.object(browser_task, "_command", return_value='{"ok":false,"available":false,"reason":"open_site_navigation_failed","steps":[]}') as command,
+        ):
+            result = browser_task.run_task({"url": "https://shop.example/orders", "open_site": True, "actions": [{"op": "click", "selector": "#submit"}], "read_summary": False})
+        self.assertFalse(result["ok"])
+        self.assertEqual("open_site_navigation_failed", result["reason"])
+        self.assertEqual("open_site_navigation_failed", result["foreground_handoff_required"]["reason"])
+        self.assertTrue(result["foreground_handoff_required"]["preserve_existing_tabs"])
+        command.assert_called_once()
 
     def test_task_attaches_once_runs_on_exact_current_tab_and_detaches(self):
         output = json.dumps({"content": [{"type": "text", "text": "### Open tabs\n\n- 0: (current) [Shop](https://shop.example/orders)"}]})
@@ -57,12 +133,13 @@ class BrowserTaskTests(unittest.TestCase):
             mock.patch.object(browser_task.sessions, "_status", return_value={"can_reconnect_in_background": True, "supports_native_background_flag": True, "blockers": []}),
             mock.patch.object(browser_task.sessions, "_reconnect", return_value={"ok": True, "session_verified": True}),
             mock.patch.object(browser_task.sessions, "_detach", return_value={"ok": True}),
-            mock.patch.object(browser_task, "_command", return_value='{"ok":false,"available":false,"reason":"active_tab_url_mismatch","verified_url":"about:blank","steps":[]}') as command,
+            mock.patch.object(browser_task, "_command", return_value='{"ok":false,"available":false,"reason":"target_tab_unavailable","open_urls":["about://"],"steps":[]}') as command,
         ):
             result = browser_task.run_task({"url": "https://shop.example/orders", "actions": [{"op": "click", "selector": "#submit"}]})
         command.assert_called_once()
         self.assertFalse(result["ok"])
-        self.assertEqual("active_tab_url_mismatch", result["reason"])
+        self.assertEqual("target_tab_unavailable", result["reason"])
+        self.assertTrue(result["foreground_handoff_required"]["preserve_existing_tabs"])
         self.assertFalse(result["active_tab_verified"])
 
     def test_unavailable_profile_never_attaches(self):
@@ -76,6 +153,7 @@ class BrowserTaskTests(unittest.TestCase):
         attach.assert_not_called()
         self.assertFalse(result["available"])
         self.assertEqual(["profile_mismatch_or_unverified"], result["blockers"])
+        self.assertEqual("continue_existing_tab", result["foreground_handoff_required"]["intent"])
 
     def test_cli_version_check_precedes_browser_status(self):
         with (
@@ -111,6 +189,7 @@ class BrowserTaskTests(unittest.TestCase):
             result = browser_task.run_task({"url": "https://shop.example/"})
         attach.assert_not_called()
         self.assertEqual(["unsupported_browser_version_for_background_attach"], result["blockers"])
+        self.assertEqual("continue_existing_tab", result["foreground_handoff_required"]["intent"])
 
     def test_custom_exact_profile_session_is_reused_without_detach(self):
         status = {
@@ -142,9 +221,9 @@ class BrowserTaskTests(unittest.TestCase):
         self.assertEqual(2000, validated["actions"][0]["timeout_ms"])
         self.assertEqual(5, validated["actions"][1]["limit"])
         code = browser_task._task_code(validated["url"], validated["actions"], validated["read_summary"])
-        self.assertIn("normUrl", code)
+        self.assertNotIn("normUrl", code)
         self.assertIn("open_urls: openUrls", code)
-        self.assertIn("only_blank_tab_authorize_target_in_extension", code)
+        self.assertNotIn("only_blank_tab_authorize_target_in_extension", code)
         self.assertIn("action.op === 'read_list'", code)
 
     def test_read_modes_validation_and_runtime_parity(self):
@@ -232,9 +311,8 @@ fn(targetPage).then(res => { process.stdout.write(JSON.stringify(res)); });
             {"op": "read", "text": "5"},
         ], res["steps"])
 
-    def test_close_blank_on_miss_closes_blank_tabs_only_on_new_managed_attach(self):
-        code_new = browser_task._task_code("https://shop.example/orders", [], False, close_blank_on_miss=True)
-        code_reused = browser_task._task_code("https://shop.example/orders", [], False, close_blank_on_miss=False)
+    def test_miss_never_closes_user_blank_tabs(self):
+        code = browser_task._task_code("https://shop.example/orders", [], False)
         harness = """
 let closedUrls = [];
 const makePage = (url) => {
@@ -250,33 +328,20 @@ blankPage.context = () => ({ pages: () => [blankPage] });
 const fn = eval('(' + process.argv[1] + ')');
 fn(blankPage).then(res => { process.stdout.write(JSON.stringify({ res, closedUrls })); });
 """
-        for code, expected_closed in ((code_new, 1), (code_reused, 0)):
-            proc = subprocess.run(
-                ["node", "-e", harness, code],
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                timeout=15,
-                check=True,
-            )
-            payload = json.loads(proc.stdout)
-            self.assertFalse(payload["res"]["ok"])
-            self.assertEqual("target_tab_unavailable", payload["res"]["reason"])
-            self.assertEqual(expected_closed, len(payload["closedUrls"]))
-            if expected_closed:
-                self.assertEqual(expected_closed, payload["res"].get("blank_tabs_closed"))
-            else:
-                self.assertNotIn("blank_tabs_closed", payload["res"])
+        proc = subprocess.run(["node", "-e", harness, code], capture_output=True, text=True, encoding="utf-8", timeout=15, check=True)
+        payload = json.loads(proc.stdout)
+        self.assertFalse(payload["res"]["ok"])
+        self.assertEqual("target_tab_unavailable", payload["res"]["reason"])
+        self.assertEqual([], payload["closedUrls"])
 
         with (
             mock.patch.object(browser_task, "_cli_version", return_value=(0, 1, 25)),
             mock.patch.object(browser_task.sessions, "_status", return_value={"can_reconnect_in_background": True, "supports_native_background_flag": True, "blockers": []}),
             mock.patch.object(browser_task.sessions, "_reconnect", return_value={"ok": True, "session_verified": True}),
-            mock.patch.object(browser_task.sessions, "_detach", return_value={"ok": True, "closed_blank_tabs": 0}) as detach,
-            mock.patch.object(browser_task, "_command", return_value='{"ok":false,"available":false,"reason":"target_tab_unavailable","open_urls":["about://"],"hint":"only_blank_tab_authorize_target_in_extension","blank_tabs_closed":1,"steps":[]}'),
+            mock.patch.object(browser_task.sessions, "_detach", return_value={"ok": True}) as detach,
+            mock.patch.object(browser_task, "_command", return_value='{"ok":false,"available":false,"reason":"target_tab_unavailable","open_urls":["about://"],"steps":[]}'),
         ):
             res = browser_task.run_task({"browser": "edge", "profile": "Default", "url": "https://shop.example/orders", "read_summary": False})
-        self.assertEqual(1, res["blank_tabs_closed"])
         self.assertTrue(res["detached"])
         detach.assert_called_once_with("edge", "Default", browser_task.sessions._default_session("edge", "Default"), close_blank_tabs=False)
 

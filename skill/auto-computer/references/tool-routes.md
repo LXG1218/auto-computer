@@ -30,7 +30,8 @@ $py = if ($env:AUTO_COMPUTER_PYTHON) { $env:AUTO_COMPUTER_PYTHON } else { $runti
 ### 2) 日常浏览器
 
 - 首选 `daily_browser_run`。例如 `{"browser":"edge","profile":"Default","url":"https://example.com/orders","actions":[{"op":"read","selector":"#order-count"}]}`。工具在获准会话中确认目标 URL 后才操作，并集中处理连接和断开。动作支持 `read`（支持 `as:"text"|"count"|"attribute"`，返回格式与专用浏览器一致）、`wait_for`、`read_list`、`click`、`fill`、`select`、`check`、`uncheck`。有动作时默认跳过额外摘要。
-- 扩展只能操作已授权给该会话的标签。若令牌重连只获得空白页，请在扩展中授权原标签，或在任务允许时使用 `kept`；连接新建的 `about:blank` 会在结束时自动关闭，不残留空白标签。要求使用当前标签页的任务遇到目标不可用时，先报告原因。
+- 默认使用已配对的日常浏览器配置。打开网址时传 `open_site:true`，允许在同一配置中导航空白页。继续已有对话、表单或草稿时保留默认的精确 URL 匹配。
+- 收到 `foreground_handoff_required` 时由 Agent 接手恢复。先用 `windows-uia` 检查同一浏览器配置里目标页是否已打开。打开新网站时可以用该 Chrome/Edge 的可执行文件传 `--profile-directory=<配置目录>` 和目标网址，或借用已核实配置的窗口打开网址。继续已有对话时通过浏览器界面找原标签，核对完整网址并保留草稿；无法确认原标签时报告缺失。页面与所需控件就绪后优先交回后台，仍无法后台接手时用已有前台流程短暂完成。只有需要本人验证时才请用户操作。
 - 若返回 `needs_readback`，先核对实际状态，再决定如何继续。已完成的写操作不得重复。
 - MCP 不可用时走 CLI。`reconnect` 本身会检查状态。`status` 用于排障。
 

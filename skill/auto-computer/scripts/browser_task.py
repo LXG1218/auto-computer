@@ -89,7 +89,10 @@ def _validate(args: Any) -> dict[str, Any]:
     summary = args.get("read_summary", not bool(clean_actions))
     if not isinstance(summary, bool):
         raise ValueError("read_summary must be a boolean")
-    return {"browser": browser, "profile": profile, "url": url, "actions": clean_actions, "read_summary": summary}
+    open_site = args.get("open_site", False)
+    if not isinstance(open_site, bool):
+        raise ValueError("open_site must be a boolean")
+    return {"browser": browser, "profile": profile, "url": url, "actions": clean_actions, "read_summary": summary, "open_site": open_site}
 
 
 def _command(session: str, *command: str, timeout: int = 15) -> str:
@@ -129,14 +132,14 @@ def _task_code(
     actions: list[dict[str, Any]],
     read_summary: bool,
     *,
-    close_blank_on_miss: bool = False,
+    open_site: bool = False,
 ) -> str:
     payload = json.dumps(
         {
             "url": url,
             "actions": actions,
             "read_summary": read_summary,
-            "close_blank_on_miss": close_blank_on_miss,
+            "open_site": open_site,
         },
         ensure_ascii=True,
         separators=(",", ":"),
@@ -145,19 +148,18 @@ def _task_code(
         "async page => { const task = " + payload + "; const steps = []; "
         "const expected = new URL(task.url); if (!['http:', 'https:'].includes(expected.protocol) || expected.username || expected.password) "
         "return { ok: false, available: false, reason: 'invalid_target_url', steps }; "
-        "const normUrl = u => { const x = new URL(u); return x.origin + (x.pathname.replace(/\\/+$/, '') || '/') + x.search; }; "
         "const safeOriginPath = u => { try { const x = new URL(u); return (x.protocol === 'http:' || x.protocol === 'https:') ? (x.origin + x.pathname) : (x.protocol + '//'); } catch { return ''; } }; "
-        "const exactUrl = expected.href; const normExpected = normUrl(exactUrl); const pages = page.context().pages(); "
-        "let exactMatched = true; let matches = pages.filter(p => { try { return new URL(p.url()).href === exactUrl; } catch { return false; } }); "
-        "if (matches.length === 0) { const nm = pages.filter(p => { try { return normUrl(p.url()) === normExpected; } catch { return false; } }); "
-        "if (nm.length === 1) { exactMatched = false; matches = nm; } } "
+        "const exactUrl = expected.href; const pages = page.context().pages(); "
+        "let matches = pages.filter(p => { try { return new URL(p.url()).href === exactUrl; } catch { return false; } }); "
+        "if (matches.length === 0 && task.open_site && page.url() === 'about:blank' && pages.length === 1 && pages[0] === page) { "
+        "try { await page.goto(exactUrl, { waitUntil: 'domcontentloaded', timeout: 10000 }); } "
+        "catch (error) { return { ok: false, available: false, reason: 'open_site_navigation_failed', error: String(error.message || error).slice(0, 300), steps }; } "
+        "if (page.isClosed() || new URL(page.url()).href !== exactUrl) return { ok: false, available: false, reason: 'open_site_navigation_unverified', steps }; "
+        "matches = [page]; } "
         "if (matches.length !== 1) { const openUrls = Array.from(new Set(pages.map(p => safeOriginPath(p.url())).filter(Boolean))).slice(0, 8); "
-        "const allBlank = openUrls.length > 0 && openUrls.every(u => u.startsWith('about:') || u.endsWith('newtab')); "
-        "let blankClosed = 0; "
-        "if (allBlank && task.close_blank_on_miss) { for (const p of pages) { try { if (p.url() === 'about:blank' && !p.isClosed()) { await p.close(); blankClosed++; } } catch {} } } "
-        "return { ok: false, available: false, reason: matches.length ? 'ambiguous_target_url' : 'target_tab_unavailable', open_urls: openUrls, ...(allBlank ? { hint: 'only_blank_tab_authorize_target_in_extension' } : {}), ...(blankClosed ? { blank_tabs_closed: blankClosed } : {}), steps }; } "
+        "return { ok: false, available: false, reason: matches.length ? 'ambiguous_target_url' : 'target_tab_unavailable', open_urls: openUrls, steps }; } "
         "const targetPage = matches[0]; const matchedHref = new URL(targetPage.url()).href; "
-        "const samePage = () => !targetPage.isClosed() && (() => { try { return exactMatched ? new URL(targetPage.url()).href === exactUrl : normUrl(targetPage.url()) === normExpected; } catch { return false; } })(); "
+        "const samePage = () => !targetPage.isClosed() && (() => { try { return new URL(targetPage.url()).href === exactUrl; } catch { return false; } })(); "
         "const fail = (reason, needsReadback = false) => ({ ok: false, reason, steps, ...(needsReadback ? { needs_readback: true } : {}) }); "
         "if (!samePage()) return fail('target_tab_url_mismatch'); "
         "for (let i = 0; i < task.actions.length; i++) { const action = task.actions[i]; "
@@ -210,6 +212,18 @@ def _run_code_result(output: str) -> dict[str, Any]:
     return value
 
 
+def _foreground_handoff(browser: str, profile: str, url: str, reason: str, *, open_site: bool) -> dict[str, Any]:
+    return {
+        "browser": browser,
+        "profile": profile,
+        "url": url,
+        "intent": "open_site" if open_site else "continue_existing_tab",
+        "reason": reason,
+        "preserve_existing_tabs": True,
+        "navigate_existing_blank_only": open_site,
+    }
+
+
 def run_task(raw_args: Any) -> dict[str, Any]:
     args = _validate(raw_args)
     browser, profile, url = args["browser"], args["profile"], args["url"]
@@ -238,6 +252,9 @@ def run_task(raw_args: Any) -> dict[str, Any]:
             "blockers": ["unsupported_browser_version_for_background_attach"],
             "profile_verified": False,
             "active_tab_verified": False,
+            "foreground_handoff_required": _foreground_handoff(
+                browser, profile, url, "unsupported_browser_version_for_background_attach", open_site=args["open_site"]
+            ),
         }
     if not (reusable or custom or status.get("can_reconnect_in_background")):
         return {
@@ -247,20 +264,21 @@ def run_task(raw_args: Any) -> dict[str, Any]:
             "blockers": status.get("blockers", []),
             "profile_verified": False,
             "active_tab_verified": False,
+            "foreground_handoff_required": _foreground_handoff(
+                browser, profile, url, "daily_browser_attach_unavailable", open_site=args["open_site"]
+            ),
         }
 
-    managed_new_attach = not reusable and not custom
-    code = _task_code(
-        url,
-        args["actions"],
-        args["read_summary"],
-        close_blank_on_miss=managed_new_attach,
-    )
+    code = _task_code(url, args["actions"], args["read_summary"])
+    navigate_code = _task_code(url, [], False, open_site=True) if args["open_site"] else None
     if len(subprocess.list2cmdline([str(sessions.CLI), code])) > 30_000:
         raise ValueError("Browser action batch exceeds the Windows command line limit. Use a smaller batch.")
+    if navigate_code and len(subprocess.list2cmdline([str(sessions.CLI), navigate_code])) > 30_000:
+        raise ValueError("Browser navigation command exceeds the Windows command line limit")
 
     attached = False
     result: dict[str, Any] | None = None
+    phase = "navigation" if navigate_code else "actions"
     try:
         if reusable:
             session = managed_session
@@ -285,10 +303,32 @@ def run_task(raw_args: Any) -> dict[str, Any]:
             return result
 
         try:
+            if navigate_code:
+                nav_output = _command(session, "--raw", "run-code", navigate_code, timeout=15)
+                nav_result = _run_code_result(nav_output)
+                if not nav_result.get("ok"):
+                    result = {
+                        **nav_result,
+                        **base,
+                        "profile_verified": bool(attach.get("session_verified") or attach.get("session_reusable")),
+                        "foreground_handoff_required": {
+                            **_foreground_handoff(
+                                browser, profile, url,
+                                nav_result.get("reason", "open_site_navigation_unavailable"), open_site=True,
+                            ),
+                        },
+                    }
+                    return result
+            phase = "actions"
             output = _command(session, "--raw", "run-code", code, timeout=40)
             run_result = _run_code_result(output)
         except (OSError, RuntimeError, subprocess.TimeoutExpired):
-            result = {"ok": False, "reason": "task_result_unknown", "needs_readback": True}
+            result = {"ok": False, "reason": "open_site_result_unknown" if phase == "navigation" else "task_result_unknown", "needs_readback": True}
+            if phase == "navigation":
+                result["foreground_handoff_required"] = {
+                    **_foreground_handoff(browser, profile, url, "open_site_result_unknown", open_site=True),
+                    "inspect_before_retry": True,
+                }
             return result
         result = {
             **run_result,
@@ -298,20 +338,17 @@ def run_task(raw_args: Any) -> dict[str, Any]:
             "session_reused": bool(attach.get("session_reusable")),
             "elapsed_ms": round((time.perf_counter() - started) * 1000, 2),
         }
+        if not run_result.get("ok") and run_result.get("reason") == "target_tab_unavailable":
+            result["foreground_handoff_required"] = _foreground_handoff(
+                browser, profile, url, "target_tab_unavailable", open_site=args["open_site"]
+            )
         return result
     finally:
         if attached:
             try:
-                already_closed_blanks = bool(isinstance(result, dict) and result.get("blank_tabs_closed"))
-                detach_result = (
-                    sessions._detach(browser, profile, session, close_blank_tabs=False)
-                    if already_closed_blanks
-                    else sessions._detach(browser, profile, session)
-                )
+                detach_result = sessions._detach(browser, profile, session, close_blank_tabs=False)
                 if result is not None:
                     result["detached"] = bool(detach_result.get("ok"))
-                    if detach_result.get("closed_blank_tabs") and not result.get("blank_tabs_closed"):
-                        result["blank_tabs_closed"] = detach_result["closed_blank_tabs"]
                     if not detach_result.get("ok"):
                         result["detach_error"] = detach_result.get("error", "detach was not verified")
             except Exception as exc:

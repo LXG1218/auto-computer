@@ -31,6 +31,7 @@ const TOOLS = [
         browser: { type: "string", enum: ["chrome", "edge"] },
         profile: { type: "string" },
         url: { type: "string" },
+        open_site: { type: "boolean" },
         actions: { type: "array", items: { type: "object" } },
         read_summary: { type: "boolean" },
         fallback_to_kept: { type: "boolean" },
