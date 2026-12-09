@@ -91,6 +91,9 @@ _TREE_SEQ = 0
 _FOREGROUND_OBSERVATIONS: OrderedDict[str, tuple[Any, tuple[int, int, int, int], int, int, float]] = OrderedDict()
 _FOREGROUND_CLICK_ID = 0
 _ASYNC_POINTER_CLEANUP: set[str] = set()
+_WINDOW_LIFECYCLES: dict[str, dict[str, Any]] = {}
+_WINDOW_LIFECYCLE_TTL_S = 600.0
+_WINDOW_LIFECYCLE_MAX = 16
 
 TOOLS = [
     {
@@ -167,9 +170,19 @@ TOOLS = [
                 "points": {"type": "array", "items": {"type": "array", "items": {"type": "integer"}}},
                 "screenshot_id": {"type": "string"},
                 "interval_ms": {"type": "integer"},
+                "region": {"type": "array", "items": {"type": "integer"}, "minItems": 4, "maxItems": 4},
             },
             "required": ["hwnd", "action", "foreground", "expected_pid", "expected_bounds"],
         },
+    },
+    {
+        "name": "window_lifecycle",
+        "description": "Restore an explicitly identified HWND without activation and optionally return it to its original minimized state.",
+        "inputSchema": {"type": "object", "properties": {
+            "action": {"type": "string", "enum": ["restore", "finish"]},
+            "hwnd": {"type": ["string", "integer"]}, "pid": {"type": "integer"},
+            "bounds": {"type": "array", "items": {"type": "integer"}},
+            "lease_id": {"type": "string"}}, "required": ["action"]},
     },
 ]
 
@@ -335,13 +348,22 @@ def _apply_inspect_budget(
 
     encoded = json.dumps(out, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     if len(encoded) > max_bytes:
-        trimmed = list(compact)
-        while trimmed and len(json.dumps({**out, "controls": trimmed, "truncated": True, "truncatedByBytes": True}, ensure_ascii=False, separators=(",", ":")).encode("utf-8")) > max_bytes:
-            trimmed.pop()
-        out["controls"] = trimmed
-        out["count"] = len(trimmed)
-        out["truncated"] = True
-        out["truncatedByBytes"] = True
+        def candidate(end: int) -> dict[str, Any]:
+            return {**out, "controls": compact[:end], "count": end,
+                    "truncated": True, "truncatedByBytes": True}
+
+        low, high = 0, len(compact)
+        while low < high:
+            mid = (low + high + 1) // 2
+            size = len(json.dumps(candidate(mid), ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+            if size <= max_bytes:
+                low = mid
+            else:
+                high = mid - 1
+        out = candidate(low)
+        final_size = len(json.dumps(out, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+        if final_size > max_bytes:
+            raise BridgeError("inspect metadata exceeds max_bytes; no complete truncation envelope fits")
     elif not out.get("truncated"):
         # A delta baseline must describe controls the caller actually received.
         _cache_inspect(new_id, hwnd, view, compact)
@@ -399,7 +421,8 @@ def _validate_actions(raw: Any) -> list[dict[str, Any]]:
     return clean
 
 
-def _resolve_action_bindings(hwnd: str, raw_actions: Any, binding_app: Any) -> tuple[list[dict[str, Any]], int | None]:
+def _resolve_action_bindings(hwnd: str, raw_actions: Any, binding_app: Any,
+                             binding_cache: dict[str, dict[str, Any]] | None = None) -> tuple[list[dict[str, Any]], int | None]:
     actions = raw_actions
     if not isinstance(actions, list) or not any(isinstance(a, dict) and "binding" in a for a in actions):
         if binding_app is not None:
@@ -434,7 +457,9 @@ def _resolve_action_bindings(hwnd: str, raw_actions: Any, binding_app: Any) -> t
             if not isinstance(key, str) or not re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", key):
                 raise BridgeError(f"actions[{i}].binding must be a valid binding key")
             try:
-                item = adapter_registry.get_binding(app, key)
+                item = (binding_cache or {}).get(key)
+                if item is None:
+                    item = adapter_registry.get_binding(app, key)
             except (ValueError, OSError) as exc:
                 raise BridgeError(f"binding {key!r} is invalid: {exc}; use targeted inspect") from exc
             if not item or item.get("verification") != "tested_background" or item.get("route") != "uia":
@@ -1155,6 +1180,8 @@ def _call(name: str, args: Any) -> dict[str, Any]:
             return launch_registered_target(app_id)
         except (OSError, ValueError) as exc:
             raise BridgeError(str(exc)) from exc
+    if name == "window_lifecycle":
+        return _window_lifecycle(args)
     if name == "inspect_window":
         hwnd = _hwnd(args.get("hwnd"))
         depth = _int_arg(args, "max_depth", 5, 1, 8)
@@ -1199,12 +1226,16 @@ def _call(name: str, args: Any) -> dict[str, Any]:
             resolved_hwnd = hwnd
         else:
             raise BridgeError("run_actions requires either hwnd or process")
+        binding_cache: dict[str, dict[str, Any]] = {}
+        routed = _execute_non_uia_binding(hwnd, args.get("actions"), args.get("binding_app"), binding_cache)
+        if routed is not None:
+            return routed
         allow_foreground = args.get("allow_foreground", False)
         if not isinstance(allow_foreground, bool):
             raise BridgeError("allow_foreground must be a boolean")
         if allow_foreground and args.get("binding_app") is not None:
             raise BridgeError("verified bindings are for background actions")
-        actions, expected_pid = _resolve_action_bindings(hwnd, args.get("actions"), args.get("binding_app"))
+        actions, expected_pid = _resolve_action_bindings(hwnd, args.get("actions"), args.get("binding_app"), binding_cache)
         has_fg_action = any(_action_requires_foreground(a) for a in actions)
         if has_fg_action and not allow_foreground:
             raise BridgeError("Foreground self-drawn actions (__fg_*) require explicit allow_foreground=true")
@@ -1239,6 +1270,209 @@ def _call(name: str, args: Any) -> dict[str, Any]:
     raise BridgeError(f"unknown tool: {name}")
 
 
+def _run_window_helper(command: str, hwnd: int, pid: int) -> dict[str, Any]:
+    helper = UIA_WORKER.resolve().parent / "win_background.py"
+    if not helper.is_file():
+        raise BridgeError("no-activate Win32 helper is unavailable")
+    argv = [sys.executable, "-X", "utf8", str(helper), command, "--hwnd", str(hwnd), "--pid", str(pid)]
+    code, stdout, stderr = _run_watched(argv, timeout_s=5, abort_file=None, label="window helper")
+    try:
+        value = json.loads(stdout.strip())
+    except json.JSONDecodeError as exc:
+        raise BridgeError(f"window helper returned invalid JSON: {stderr[-400:] or stdout[-400:]}") from exc
+    if not isinstance(value, dict):
+        raise BridgeError("window helper returned an invalid result")
+    return value
+
+
+def _window_lifecycle(args: dict[str, Any]) -> dict[str, Any]:
+    action = args.get("action")
+    if action == "restore":
+        hwnd = int(_hwnd(args.get("hwnd")))
+        pid = _int_arg(args, "pid", 0, 1, 0x7FFFFFFF)
+        bounds = args.get("bounds")
+        if (not isinstance(bounds, list) or len(bounds) != 4 or
+                any(isinstance(x, bool) or not isinstance(x, int) for x in bounds)):
+            raise BridgeError("bounds must be the current physical bounds for the explicit HWND")
+        if os.name != "nt":
+            raise BridgeError("window lifecycle is available only on Windows")
+        try:
+            owner_pid, _app = adapter_registry.window_owner(hwnd)
+        except Exception as exc:
+            raise BridgeError("could not verify HWND owner") from exc
+        before = _window_state(hwnd)
+        if owner_pid != pid or before["pid"] != pid or before["bounds"] != bounds:
+            raise BridgeError("stale HWND/PID/bounds; inspect the target again")
+        now = time.monotonic()
+        for old_lease, entry in list(_WINDOW_LIFECYCLES.items()):
+            if entry["expiresAt"] <= now:
+                _WINDOW_LIFECYCLES.pop(old_lease, None)
+        if any(entry["hwnd"] == hwnd for entry in _WINDOW_LIFECYCLES.values()):
+            raise BridgeError("this HWND already has an active lifecycle lease")
+        if len(_WINDOW_LIFECYCLES) >= _WINDOW_LIFECYCLE_MAX:
+            raise BridgeError("too many active window lifecycle leases")
+        if not before["visible"] and not before["minimized"]:
+            raise BridgeError("hidden windows cannot be restored by this lifecycle")
+        lease = uuid.uuid4().hex
+        input_tick = _last_input_tick()
+        if before["minimized"]:
+            restored = _run_window_helper("show-noactivate", hwnd, pid)
+            after = _window_state(hwnd)
+            if not restored.get("ok") or after["pid"] != pid or after["minimized"] or not after["visible"]:
+                return {"ok": False, "reason": "no-activate restore was not verified", "helper": restored, "stateAfter": after}
+        else:
+            after = before
+        _WINDOW_LIFECYCLES[lease] = {"hwnd": hwnd, "pid": pid, "bounds": list(bounds),
+                                     "wasMinimized": bool(before["minimized"]),
+                                     "foreground": before["foregroundHwnd"],
+                                     "inputTick": input_tick,
+                                     "restoredBounds": list(after["bounds"]),
+                                     "threadId": before.get("threadId"),
+                                     "expiresAt": time.monotonic() + _WINDOW_LIFECYCLE_TTL_S}
+        return {"ok": True, "lease_id": lease, "targetBefore": before, "targetAfter": after,
+                "restored": bool(before["minimized"]), "activated": False}
+    if action == "finish":
+        lease = args.get("lease_id")
+        if not isinstance(lease, str) or not lease:
+            raise BridgeError("finish requires lease_id returned by restore")
+        record = _WINDOW_LIFECYCLES.pop(lease, None)
+        if record is None:
+            raise BridgeError("unknown or already-finished lifecycle lease")
+        if os.name != "nt":
+            raise BridgeError("window lifecycle is available only on Windows")
+        if record["expiresAt"] <= time.monotonic():
+            return {"ok": False, "minimized": False, "reason": "lifecycle lease expired; preserving user state"}
+        hwnd, pid = record["hwnd"], record["pid"]
+        current = _window_state(hwnd)
+        try:
+            owner_pid, _app = adapter_registry.window_owner(hwnd)
+        except Exception:
+            owner_pid = 0
+        if (owner_pid != pid or current["pid"] != pid or current["bounds"] != record["restoredBounds"] or
+                (record["threadId"] is not None and current.get("threadId") != record["threadId"])):
+            return {"ok": False, "minimized": False, "reason": "target identity or geometry changed; lease released", "targetAfter": current}
+        if not record["wasMinimized"]:
+            return {"ok": True, "minimized": False, "reason": "target was not originally minimized", "targetAfter": current}
+        if (current["foregroundHwnd"] != record["foreground"] or current["foregroundHwnd"] == hwnd or
+                _last_input_tick() != record["inputTick"]):
+            return {"ok": True, "minimized": False, "reason": "foreground changed; preserving user state", "targetAfter": current}
+        minimized = _run_window_helper("minimize-noactivate", hwnd, pid)
+        after = _window_state(hwnd)
+        return {"ok": bool(minimized.get("ok") and after["pid"] == pid and after["minimized"]),
+                "minimized": bool(after.get("minimized")), "helper": minimized, "targetAfter": after}
+    raise BridgeError("window_lifecycle action must be restore or finish")
+
+
+def _last_input_tick() -> int:
+    if os.name != "nt":
+        raise BridgeError("window lifecycle is available only on Windows")
+    import ctypes
+    from ctypes import wintypes
+
+    class LASTINPUTINFO(ctypes.Structure):
+        _fields_ = [("cbSize", wintypes.UINT), ("dwTime", wintypes.DWORD)]
+
+    info = LASTINPUTINFO(ctypes.sizeof(LASTINPUTINFO), 0)
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    if not user32.GetLastInputInfo(ctypes.byref(info)):
+        raise BridgeError("could not verify user input state")
+    return int(info.dwTime)
+
+
+def _run_json_script(script_name: str, args: list[str], *, allow_nonzero: bool = False) -> dict[str, Any]:
+    script = UIA_WORKER.resolve().parent / script_name
+    if not script.is_file():
+        raise BridgeError(f"desktop helper is unavailable: {script_name}")
+    code, stdout, stderr = _run_watched([sys.executable, "-X", "utf8", str(script), *args],
+                                        timeout_s=10, abort_file=None, label=script_name)
+    try:
+        result = json.loads(stdout.strip())
+    except json.JSONDecodeError as exc:
+        raise BridgeError(f"{script_name} returned invalid JSON: {stderr[-400:] or stdout[-400:]}") from exc
+    if not isinstance(result, dict):
+        raise BridgeError(f"{script_name} returned an invalid result")
+    if code and not allow_nonzero:
+        raise BridgeError(result.get("error") or f"{script_name} failed")
+    return result
+
+
+def _execute_non_uia_binding(hwnd: str, actions: Any, binding_app: Any,
+                             binding_cache: dict[str, dict[str, Any]] | None = None) -> dict[str, Any] | None:
+    if not isinstance(actions, list) or not any(isinstance(a, dict) and "binding" in a for a in actions):
+        return None
+    if not isinstance(binding_app, str) or not binding_app.strip() or len(binding_app) > 128:
+        raise BridgeError("binding_app is required when actions use binding")
+    if os.name != "nt":
+        raise BridgeError("verified bindings require Windows HWND owner verification")
+    loaded: list[tuple[int, str, dict[str, Any]]] = []
+    for index, raw in enumerate(actions):
+        if not isinstance(raw, dict) or "binding" not in raw:
+            continue
+        key = raw["binding"]
+        if not isinstance(key, str) or not re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", key):
+            raise BridgeError("binding must be a valid registry key")
+        try:
+            item = adapter_registry.get_binding(binding_app.strip(), key)
+        except (ValueError, OSError) as exc:
+            raise BridgeError(f"binding {key!r} is invalid: {exc}") from exc
+        if not item or str(item.get("app", "")).casefold() != binding_app.strip().casefold() or str(item.get("action", "")).casefold() != key.casefold():
+            raise BridgeError(f"binding {key!r} identity does not match its registry key")
+        loaded.append((index, key, item))
+    if loaded and all(item.get("route") == "uia" for _, _, item in loaded):
+        if binding_cache is not None:
+            binding_cache.update({key: item for _, key, item in loaded})
+        return None
+    if len(actions) != 1 or len(loaded) != 1 or loaded[0][0] != 0:
+        raise BridgeError("MSAA/Win32 bindings currently require a single isolated action; split the batch before execution")
+    action = dict(actions[0])
+    key = action.pop("binding")
+    item = loaded[0][2]
+    route, selector = item.get("route"), item.get("selector")
+    try:
+        pid, app = adapter_registry.window_owner(int(hwnd))
+    except Exception as exc:
+        raise BridgeError("could not verify target HWND owner; select a current window") from exc
+    if app.casefold() != binding_app.strip().casefold() or pid <= 0:
+        raise BridgeError(f"binding_app mismatch or unverified HWND owner: {app or 'unknown'}")
+    if route not in {"msaa", "win32"} or not isinstance(selector, dict):
+        raise BridgeError("unsupported desktop binding route or selector")
+    if route == "msaa":
+        if action.get("op", action.get("action", action.get("type"))) != "read":
+            raise BridgeError("MSAA bindings are read-only exact locators")
+        if set(selector) - {"name", "role", "expect_class"} or bool(selector.get("name")) == bool(selector.get("role")):
+            raise BridgeError("MSAA binding requires exactly one exact name or role selector")
+        argv = ["--hwnd", hwnd, "--pid", str(pid)]
+        argv += ["--name", selector["name"]] if selector.get("name") else ["--role", selector["role"]]
+        if selector.get("expect_class"):
+            argv += ["--expect-class", selector["expect_class"]]
+        result = _run_json_script("msaa_background.py", argv, allow_nonzero=True)
+        matches = result.get("matches")
+        if result.get("truncated"):
+            raise BridgeError("MSAA scan was truncated; uniqueness cannot be established")
+        if not isinstance(matches, list) or len(matches) != 1:
+            raise BridgeError(f"MSAA binding matched {len(matches) if isinstance(matches, list) else 0} elements; exactly one is required")
+        return {"ok": True, "route": "msaa", "results": [{"op": "read", "match": matches[0]}], "scan": {"visited": result.get("visited"), "truncated": False}}
+    if action.get("op", action.get("action", action.get("type"))) != "set_value" or not isinstance(action.get("value"), str):
+        raise BridgeError("Win32 native edit binding supports set_value with a string value only")
+    if item.get("verification") not in {"tested_readback", "tested_background"}:
+        raise BridgeError("Win32 set_value requires a readback-tested binding")
+    if set(selector) - {"class_name", "control_id", "message"} or not isinstance(selector.get("class_name"), str):
+        raise BridgeError("Win32 binding requires an exact class_name and control_id")
+    if not selector.get("control_id") or selector.get("message") not in (None, "WM_SETTEXT"):
+        raise BridgeError("Win32 binding only allows control_id resolved to WM_SETTEXT")
+    try:
+        control_id = int(str(selector["control_id"]), 0)
+    except ValueError as exc:
+        raise BridgeError("Win32 control_id must be a decimal or 0x-prefixed integer") from exc
+    if not 0 <= control_id <= 0xFFFF:
+        raise BridgeError("Win32 control_id must be between 0 and 65535")
+    result = _run_json_script("win_background.py", ["set-native-edit", "--hwnd", hwnd,
+        "--pid", str(pid), "--control-id", str(control_id), "--expected-class", selector["class_name"],
+        "--text", action["value"]], allow_nonzero=True)
+    return {"ok": result.get("ok") is True, "route": "win32", "results": [result],
+            "effectVerified": result.get("readback_matches") is True}
+
+
 def _window_state(hwnd: int) -> dict[str, Any]:
     """Read the exact target's PID, visibility, foreground state, and physical bounds."""
     import ctypes
@@ -1263,7 +1497,7 @@ def _window_state(hwnd: int) -> dict[str, Any]:
     if not user32.IsWindow(handle):
         raise BridgeError("target HWND is no longer a window")
     pid = wintypes.DWORD()
-    user32.GetWindowThreadProcessId(handle, ctypes.byref(pid))
+    thread_id = user32.GetWindowThreadProcessId(handle, ctypes.byref(pid))
     rect = wintypes.RECT()
     if not user32.GetWindowRect(handle, ctypes.byref(rect)):
         raise BridgeError("could not read target window bounds")
@@ -1273,11 +1507,25 @@ def _window_state(hwnd: int) -> dict[str, Any]:
     return {
         "hwnd": hwnd,
         "pid": int(pid.value),
+        "threadId": int(thread_id),
         "visible": bool(user32.IsWindowVisible(handle)),
         "minimized": bool(user32.IsIconic(handle)),
         "foregroundHwnd": int(user32.GetForegroundWindow() or 0),
         "bounds": bounds,
     }
+
+
+def _crop_screenshot(image: Any, region: Any) -> tuple[Any, list[int]]:
+    width, height = image.size
+    if region is None:
+        return image, [0, 0]
+    if (not isinstance(region, list) or len(region) != 4 or
+            any(isinstance(v, bool) or not isinstance(v, int) for v in region)):
+        raise BridgeError("region must be [x,y,width,height] in window-relative physical pixels")
+    x, y, crop_width, crop_height = region
+    if crop_width <= 0 or crop_height <= 0 or x < 0 or y < 0 or x + crop_width > width or y + crop_height > height:
+        raise BridgeError("region must be non-empty and fully inside the target screenshot")
+    return image.crop((x, y, x + crop_width, y + crop_height)), [x, y]
 
 
 def _check_point_not_covered(hwnd: int, expected_pid: int, x: int, y: int) -> None:
@@ -1538,9 +1786,6 @@ def _foreground_desktop(args: dict[str, Any]) -> dict[str, Any]:
             from io import BytesIO
             observation_image = ImageGrab.grab(bbox=(left, top, right, bottom), all_screens=True)
             width, height = observation_image.size
-            output = BytesIO()
-            observation_image.save(output, format="PNG")
-            image_data = output.getvalue()
         except Exception as exc:
             raise BridgeError(f"in-process screenshot capture failed: {type(exc).__name__}: {exc}") from exc
         after = _window_state(hwnd)
@@ -1549,11 +1794,19 @@ def _foreground_desktop(args: dict[str, Any]) -> dict[str, Any]:
             raise BridgeError("target PID, geometry, or foreground changed during screenshot; discard this capture and re-observe")
         if [width, height] != expected_size:
             raise BridgeError(f"screen crop dimensions {width}x{height} do not match target bounds {expected_size[0]}x{expected_size[1]}; coordinates are unavailable")
+        full_observation = observation_image.copy()
+        observation_image, crop_offset = _crop_screenshot(observation_image, args.get("region"))
+        width, height = observation_image.size
+        if observation_image.getbbox() is None or all(lo == hi for lo, hi in observation_image.getextrema()):
+            raise BridgeError("screenshot appears blank; re-observe the target before visual identification")
+        output = BytesIO()
+        observation_image.save(output, format="PNG")
+        image_data = output.getvalue()
         screenshot_id = uuid.uuid4().hex
-        _FOREGROUND_OBSERVATIONS[screenshot_id] = (observation_image.copy(), tuple(before["bounds"]), before["pid"], hwnd, time.monotonic() + 30.0)
+        _FOREGROUND_OBSERVATIONS[screenshot_id] = (full_observation, tuple(before["bounds"]), before["pid"], hwnd, time.monotonic() + 30.0)
         while len(_FOREGROUND_OBSERVATIONS) > 8:
             _FOREGROUND_OBSERVATIONS.popitem(last=False)
-        return {"ok": True, "action": action, "target": after, "screenBounds": after["bounds"], "screenshotId": screenshot_id, "png": image_data, "width": width, "height": height, "effectVerified": False}
+        return {"ok": True, "action": action, "target": after, "screenBounds": after["bounds"], "screenshotId": screenshot_id, "cropOffset": crop_offset, "png": image_data, "width": width, "height": height, "effectVerified": False}
 
     if action == "click":
         px, py = point("x", "y")

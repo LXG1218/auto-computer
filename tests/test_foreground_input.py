@@ -288,6 +288,78 @@ class ForegroundCoordinateInputTests(unittest.TestCase):
         self.assertTrue(fake.sent[0][2] & 0x8000)
         self.assertFalse(fake.sent[1][2] & 0x8000)
 
+    def test_screenshot_crop_uses_window_relative_physical_pixels_and_keeps_full_guard_image(self):
+        from PIL import ImageDraw, ImageGrab
+
+        bounds = [-20, 10, 20, 30]
+        state = dict(self.before, bounds=bounds, foregroundHwnd=99)
+        full = Image.new("RGB", (40, 20), "white")
+        ImageDraw.Draw(full).rectangle((5, 4, 10, 9), fill="black")
+        args = {"hwnd": 99, "action": "screenshot", "foreground": True,
+                "expected_pid": 11, "expected_bounds": bounds, "region": [4, 3, 10, 8]}
+        with mock.patch.object(desktop_mcp, "_window_state", return_value=dict(state)), \
+             mock.patch.object(ImageGrab, "grab", return_value=full.copy()):
+            result = desktop_mcp._foreground_desktop(args)
+        self.assertEqual([-20, 10, 20, 30], result["screenBounds"])
+        self.assertEqual([4, 3], result["cropOffset"])
+        self.assertEqual((10, 8), (result["width"], result["height"]))
+        observation = desktop_mcp._FOREGROUND_OBSERVATIONS.pop(result["screenshotId"])
+        self.assertEqual((40, 20), observation[0].size)
+        from io import BytesIO
+        sent_image = Image.open(BytesIO(result["png"]))
+        self.assertEqual((10, 8), sent_image.size)
+
+    def test_screenshot_rejects_empty_out_of_bounds_and_uniform_regions(self):
+        with self.assertRaisesRegex(desktop_mcp.BridgeError, "non-empty and fully inside"):
+            desktop_mcp._crop_screenshot(self.image, [0, 0, 0, 1])
+        with self.assertRaisesRegex(desktop_mcp.BridgeError, "fully inside"):
+            desktop_mcp._crop_screenshot(self.image, [139, 99, 2, 1])
+        from PIL import ImageGrab
+        state = dict(self.before)
+        state["foregroundHwnd"] = 99
+        args = {"hwnd": 99, "action": "screenshot", "foreground": True,
+                "expected_pid": 11, "expected_bounds": list(self.bounds)}
+        with mock.patch.object(desktop_mcp, "_window_state", return_value=dict(state)), \
+             mock.patch.object(ImageGrab, "grab", return_value=Image.new("RGB", (140, 100), "white")):
+            with self.assertRaisesRegex(desktop_mcp.BridgeError, "appears blank"):
+                desktop_mcp._foreground_desktop(args)
+
+
+class WindowLifecycleTests(unittest.TestCase):
+    def setUp(self):
+        self.minimized = {"pid": 11, "bounds": [-32000, -32000, -31900, -31900],
+                          "foregroundHwnd": 88, "visible": True, "minimized": True}
+        self.restored = {"pid": 11, "bounds": [10, 20, 410, 320],
+                         "foregroundHwnd": 88, "visible": True, "minimized": False}
+
+    def run_restore_finish(self, input_ticks):
+        minimized_after = dict(self.restored, minimized=True)
+        states = [dict(self.minimized), dict(self.restored), dict(self.restored), minimized_after]
+        with mock.patch.object(desktop_mcp.os, "name", "nt"), \
+             mock.patch.object(desktop_mcp.adapter_registry, "window_owner", return_value=(11, "Sample")), \
+             mock.patch.object(desktop_mcp, "_window_state", side_effect=states), \
+             mock.patch.object(desktop_mcp, "_last_input_tick", side_effect=input_ticks), \
+             mock.patch.object(desktop_mcp, "_run_window_helper", return_value={"ok": True}) as helper:
+            restored = desktop_mcp._window_lifecycle({"action": "restore", "hwnd": "0x63", "pid": 11,
+                                                        "bounds": self.minimized["bounds"]})
+            finished = desktop_mcp._window_lifecycle({"action": "finish", "lease_id": restored["lease_id"]})
+        return restored, finished, helper
+
+    def test_minimized_window_restores_without_activation_and_restores_original_state(self):
+        restored, finished, helper = self.run_restore_finish([123, 123])
+        self.assertTrue(restored["ok"])
+        self.assertFalse(restored["activated"])
+        self.assertNotEqual(self.minimized["bounds"], restored["targetAfter"]["bounds"])
+        self.assertTrue(finished["minimized"])
+        self.assertEqual(["show-noactivate", "minimize-noactivate"], [call.args[0] for call in helper.call_args_list])
+
+    def test_user_input_during_lifecycle_prevents_auto_minimize(self):
+        restored, finished, helper = self.run_restore_finish([123, 124])
+        self.assertTrue(restored["ok"])
+        self.assertFalse(finished["minimized"])
+        self.assertIn("preserving user state", finished["reason"])
+        helper.assert_called_once_with("show-noactivate", 99, 11)
+
 
 if __name__ == "__main__":
     unittest.main()

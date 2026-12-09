@@ -432,6 +432,34 @@ def set_native_edit(root: int, edit: int, expected_pid: int, text: str,
             **observed}
 
 
+def _find_child_by_control_id(root: int, expected_pid: int, control_id: int,
+                              expected_class: str) -> int:
+    _verify_target(root, expected_pid)
+    matches: list[int] = []
+    callback_type = ctypes.WINFUNCTYPE(wintypes.BOOL, HWND, LPARAM)
+    user32.GetDlgCtrlID.argtypes = [HWND]
+    user32.GetDlgCtrlID.restype = ctypes.c_int
+
+    def visit(hwnd: int, _param: int) -> bool:
+        if int(user32.GetDlgCtrlID(HWND(hwnd))) == control_id:
+            try:
+                target = _verify_target(root, expected_pid, int(hwnd))
+                if _class_name(target) == expected_class:
+                    matches.append(target)
+            except ValueError:
+                pass
+        return True
+
+    callback = callback_type(visit)
+    user32.EnumChildWindows.argtypes = [HWND, callback_type, LPARAM]
+    user32.EnumChildWindows.restype = wintypes.BOOL
+    if not user32.EnumChildWindows(HWND(root), callback, 0):
+        raise ctypes.WinError(ctypes.get_last_error())
+    if len(matches) != 1:
+        raise ValueError(f"control_id/class selector matched {len(matches)} child HWNDs; exactly one is required")
+    return matches[0]
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="No-focus, HWND-scoped native window operations")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -446,7 +474,9 @@ def main() -> int:
     p_min.add_argument("--pid", required=True, type=int)
     p_edit = sub.add_parser("set-native-edit")
     p_edit.add_argument("--hwnd", required=True, help="top-level HWND")
-    p_edit.add_argument("--control-hwnd", required=True)
+    p_edit.add_argument("--control-hwnd")
+    p_edit.add_argument("--control-id", type=lambda value: int(value, 0))
+    p_edit.add_argument("--expected-class")
     p_edit.add_argument("--pid", required=True, type=int)
     p_edit.add_argument("--text", required=True)
     p_edit.add_argument("--foreground-demo", action="store_true")
@@ -459,7 +489,16 @@ def main() -> int:
         elif args.command == "minimize-noactivate":
             result = set_noactivate_state(_hwnd(args.hwnd), args.pid, "minimized")
         else:
-            result = set_native_edit(_hwnd(args.hwnd), _hwnd(args.control_hwnd), args.pid, args.text,
+            if bool(args.control_hwnd) == (args.control_id is not None):
+                raise ValueError("provide exactly one of --control-hwnd or --control-id")
+            if args.control_id is not None:
+                if not args.expected_class:
+                    raise ValueError("--expected-class is required with --control-id")
+                control_hwnd = _find_child_by_control_id(_hwnd(args.hwnd), args.pid, args.control_id,
+                                                         args.expected_class)
+            else:
+                control_hwnd = _hwnd(args.control_hwnd)
+            result = set_native_edit(_hwnd(args.hwnd), control_hwnd, args.pid, args.text,
                                      args.foreground_demo)
         print(json.dumps(result))
         return 0 if result["ok"] else 1

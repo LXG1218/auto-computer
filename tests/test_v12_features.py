@@ -90,6 +90,29 @@ class DesktopMcpBudgetAndDeltaTests(unittest.TestCase):
         )
         self.assertEqual("hwnd_mismatch", miss.get("delta_fallback"))
 
+    def test_inspect_budget_keeps_longest_utf8_prefix_and_reports_metadata_overflow(self):
+        controls = [{"controlType": "Text", "automationId": f"id-{i}", "name": f"中文🙂\\\"\n-{i}", "depth": 1}
+                    for i in range(100)]
+        result = desktop_mcp._apply_inspect_budget({"ok": True, "controls": controls}, "77", max_bytes=4096)
+        packed = json.dumps(result, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        self.assertLessEqual(len(packed), 4096)
+        self.assertTrue(result["truncatedByBytes"])
+        self.assertEqual(result["controls"], [desktop_mcp._compact_control(c) for c in controls[:len(result["controls"])]])
+        if result["controls"]:
+            next_candidate = dict(result, controls=[*result["controls"], desktop_mcp._compact_control(controls[len(result["controls"])])],
+                                  count=len(result["controls"]) + 1)
+            self.assertGreater(len(json.dumps(next_candidate, ensure_ascii=False, separators=(",", ":")).encode("utf-8")), 4096)
+        with self.assertRaisesRegex(desktop_mcp.BridgeError, "metadata exceeds max_bytes"):
+            desktop_mcp._apply_inspect_budget({"ok": True, "controls": [], "metadata": "x" * 3000}, "88", max_bytes=2000)
+
+    def test_inspect_budget_preserves_small_empty_and_missing_count_results(self):
+        empty = desktop_mcp._apply_inspect_budget({"ok": True, "controls": []}, "90", max_bytes=2000)
+        self.assertEqual([], empty["controls"])
+        self.assertNotIn("truncatedByBytes", empty)
+        controls = [{"name": "A", "controlType": "Text", "depth": 0}]
+        full = desktop_mcp._apply_inspect_budget({"ok": True, "controls": controls}, "91", max_bytes=2000)
+        self.assertEqual(controls, full["controls"])
+
     def test_compact_control_omits_defaults_and_flattens_bounds(self):
         compacted = desktop_mcp._compact_control({
             "name": "OK",
@@ -396,6 +419,45 @@ class EdgeMcpNamedPipeTests(unittest.TestCase):
                 actions, pid = desktop_mcp._resolve_action_bindings("12345", [{"op": "read", "binding": "search_box"}], "Weixin")
                 self.assertEqual(4321, pid)
                 self.assertEqual("search_id", actions[0]["automationId"])
+
+    def test_msaa_binding_requires_complete_unique_read_only_match(self):
+        item = {"schema_version": 1, "app": "Sample", "action": "label", "route": "msaa",
+                "verification": "detected", "selector": {"name": "Status", "expect_class": "Main"}}
+        with mock.patch.object(desktop_mcp.os, "name", "nt"), \
+             mock.patch.object(desktop_mcp.adapter_registry, "window_owner", return_value=(77, "Sample")), \
+             mock.patch.object(desktop_mcp.adapter_registry, "get_binding", return_value=item), \
+             mock.patch.object(desktop_mcp, "_run_json_script", return_value={"matches": [{"name": "Status"}], "truncated": False, "visited": 12}) as run:
+            result = desktop_mcp._execute_non_uia_binding("4660", [{"op": "read", "binding": "label"}], "Sample")
+        self.assertEqual("msaa", result["route"])
+        self.assertEqual({"name": "Status"}, result["results"][0]["match"])
+        self.assertIn("--expect-class", run.call_args.args[1])
+        run.assert_called_once()
+
+    def test_msaa_binding_rejects_truncated_or_ambiguous_and_writes(self):
+        item = {"schema_version": 1, "app": "Sample", "action": "label", "route": "msaa",
+                "verification": "detected", "selector": {"name": "Status"}}
+        base = (mock.patch.object(desktop_mcp.os, "name", "nt"),
+                mock.patch.object(desktop_mcp.adapter_registry, "window_owner", return_value=(77, "Sample")),
+                mock.patch.object(desktop_mcp.adapter_registry, "get_binding", return_value=item))
+        with base[0], base[1], base[2], mock.patch.object(desktop_mcp, "_run_json_script", return_value={"matches": [{}, {}], "truncated": True}):
+            with self.assertRaisesRegex(desktop_mcp.BridgeError, "truncated"):
+                desktop_mcp._execute_non_uia_binding("4660", [{"op": "read", "binding": "label"}], "Sample")
+            with self.assertRaisesRegex(desktop_mcp.BridgeError, "read-only"):
+                desktop_mcp._execute_non_uia_binding("4660", [{"op": "invoke", "binding": "label"}], "Sample")
+
+    def test_win32_binding_uses_control_id_and_class_without_message_passthrough(self):
+        item = {"schema_version": 1, "app": "Sample", "action": "edit", "route": "win32",
+                "verification": "tested_readback", "selector": {"class_name": "Edit", "control_id": "0x2A", "message": "WM_SETTEXT"}}
+        with mock.patch.object(desktop_mcp.os, "name", "nt"), \
+             mock.patch.object(desktop_mcp.adapter_registry, "window_owner", return_value=(77, "Sample")), \
+             mock.patch.object(desktop_mcp.adapter_registry, "get_binding", return_value=item), \
+             mock.patch.object(desktop_mcp, "_run_json_script", return_value={"ok": True, "readback_matches": True}) as run:
+            result = desktop_mcp._execute_non_uia_binding("4660", [{"op": "set_value", "binding": "edit", "value": "hello"}], "Sample")
+        self.assertTrue(result["effectVerified"])
+        argv = run.call_args.args[1]
+        self.assertIn("--control-id", argv)
+        self.assertEqual("42", argv[argv.index("--control-id") + 1])
+        self.assertNotIn("WM_SETTEXT", argv)
 
     def test_ocr_message_fuzzy_match(self):
         scripts_dir = str(REPO_ROOT / "skill" / "auto-computer" / "scripts")
