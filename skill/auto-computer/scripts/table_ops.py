@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
+import tempfile
 import time
 from pathlib import Path
 from typing import Any
@@ -11,6 +13,28 @@ from _common import configure_utf8_stdio, emit_json
 
 _COL_REF_RE = re.compile(r"^([A-Za-z]+)")
 _ROW_REF_RE = re.compile(r"^[A-Za-z]+(\d+)$")
+
+
+class ReconcileOutputError(RuntimeError):
+    def __init__(self, message: str, artifacts: dict[str, str]):
+        super().__init__(message)
+        self.artifacts = artifacts
+
+
+def _temporary_output_path(destination: Path) -> Path:
+    fd, path = tempfile.mkstemp(prefix=f".{destination.name}.", suffix=".tmp", dir=destination.parent)
+    os.close(fd)
+    return Path(path)
+
+
+def _publish_no_replace(temporary: Path, destination: Path) -> None:
+    if os.name == "nt":
+        # Windows rename fails if the destination appeared after our preflight check.
+        os.rename(temporary, destination)
+    else:
+        # link() creates the destination atomically and fails if it already exists.
+        os.link(temporary, destination)
+        temporary.unlink()
 
 
 def _local_name(tag: str) -> str:
@@ -375,6 +399,8 @@ def reconcile_tables(
     left_header_row: int | None = None,
     right_header_row: int | None = None,
     header_auto: bool = False,
+    no_replace_outputs: bool = False,
+    verify_outputs: bool = False,
 ) -> dict[str, Any]:
     l_expected: list[str] = []
     r_expected: list[str] = []
@@ -514,33 +540,69 @@ def reconcile_tables(
         "field_diffs": field_diffs,
     }
 
-    if out_csv:
-        import csv
+    created_artifacts: dict[str, str] = {}
+    try:
+        if out_csv:
+            import csv
 
-        csv_path = Path(out_csv).resolve()
-        csv_path.parent.mkdir(parents=True, exist_ok=True)
-        with csv_path.open("w", encoding="utf-8-sig", newline="") as f:
-            writer = csv.writer(f)
-            writer.writerow(["anomaly_type", "key", "column", "left_value", "right_value", "detail"])
-            for item in only_in_left:
-                writer.writerow(["only_in_left", item["key"], "", "", "", json.dumps(item["row"], ensure_ascii=False)])
-            for item in only_in_right:
-                writer.writerow(["only_in_right", item["key"], "", "", "", json.dumps(item["row"], ensure_ascii=False)])
-            for item in dup_left:
-                writer.writerow(["duplicate_left", item["key"], "", str(item["count"]), "", "duplicate key in left table"])
-            for item in dup_right:
-                writer.writerow(["duplicate_right", item["key"], "", "", str(item["count"]), "duplicate key in right table"])
-            for item in field_diffs:
-                for d in item["diffs"]:
-                    col_label = d["left_col"] if d["left_col"] == d["right_col"] else f"{d['left_col']}:{d['right_col']}"
-                    writer.writerow(["field_diff", item["key"], col_label, d["left"], d["right"], ""])
-        result["out_csv"] = str(csv_path)
+            csv_path = Path(out_csv).resolve()
+            csv_path.parent.mkdir(parents=True, exist_ok=True)
+            write_path = _temporary_output_path(csv_path) if no_replace_outputs else csv_path
+            try:
+                with write_path.open("w", encoding="utf-8-sig", newline="") as f:
+                    writer = csv.writer(f)
+                    writer.writerow(["anomaly_type", "key", "column", "left_value", "right_value", "detail"])
+                    for item in only_in_left:
+                        writer.writerow(["only_in_left", item["key"], "", "", "", json.dumps(item["row"], ensure_ascii=False)])
+                    for item in only_in_right:
+                        writer.writerow(["only_in_right", item["key"], "", "", "", json.dumps(item["row"], ensure_ascii=False)])
+                    for item in dup_left:
+                        writer.writerow(["duplicate_left", item["key"], "", str(item["count"]), "", "duplicate key in left table"])
+                    for item in dup_right:
+                        writer.writerow(["duplicate_right", item["key"], "", "", str(item["count"]), "duplicate key in right table"])
+                    for item in field_diffs:
+                        for d in item["diffs"]:
+                            col_label = d["left_col"] if d["left_col"] == d["right_col"] else f"{d['left_col']}:{d['right_col']}"
+                            writer.writerow(["field_diff", item["key"], col_label, d["left"], d["right"], ""])
+                if verify_outputs:
+                    with write_path.open("r", encoding="utf-8-sig", newline="") as f:
+                        written_rows = sum(1 for _ in csv.reader(f))
+                    expected_rows = (1 + len(only_in_left) + len(only_in_right) + len(dup_left)
+                                     + len(dup_right) + sum(len(item["diffs"]) for item in field_diffs))
+                    if written_rows != expected_rows:
+                        raise RuntimeError(f"reconciliation CSV verification failed: expected {expected_rows} rows, got {written_rows}")
+                if no_replace_outputs:
+                    _publish_no_replace(write_path, csv_path)
+                    created_artifacts["out_csv"] = str(csv_path)
+            finally:
+                if no_replace_outputs and write_path.exists():
+                    write_path.unlink()
+            result["out_csv"] = str(csv_path)
 
-    if out_json:
-        jp = Path(out_json).resolve()
-        jp.parent.mkdir(parents=True, exist_ok=True)
-        jp.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
-        result["out_json"] = str(jp)
+        if out_json:
+            jp = Path(out_json).resolve()
+            jp.parent.mkdir(parents=True, exist_ok=True)
+            payload = json.dumps(result, ensure_ascii=False, indent=2)
+            if no_replace_outputs:
+                tmp = _temporary_output_path(jp)
+                try:
+                    tmp.write_text(payload, encoding="utf-8")
+                    if verify_outputs and json.loads(tmp.read_text(encoding="utf-8")) != result:
+                        raise RuntimeError("reconciliation JSON verification failed")
+                    _publish_no_replace(tmp, jp)
+                    created_artifacts["out_json"] = str(jp)
+                finally:
+                    if tmp.exists():
+                        tmp.unlink()
+            else:
+                jp.write_text(payload, encoding="utf-8")
+                if verify_outputs and json.loads(jp.read_text(encoding="utf-8")) != result:
+                    raise RuntimeError("reconciliation JSON verification failed")
+            result["out_json"] = str(jp)
+    except Exception as exc:
+        if created_artifacts:
+            raise ReconcileOutputError(str(exc), created_artifacts) from exc
+        raise
 
     return result
 

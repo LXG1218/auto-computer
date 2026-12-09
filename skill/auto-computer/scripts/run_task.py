@@ -242,7 +242,7 @@ def _undo(args: argparse.Namespace) -> dict[str, Any]:
     return {"ok": all(x["verified"] for x in restored), "manifest": str(manifest), "restored": restored}
 
 
-def _reconcile_from_params(params: dict[str, Any]) -> dict[str, Any]:
+def _reconcile_from_params(params: dict[str, Any], *, compact: bool = False) -> dict[str, Any]:
     from table_ops import reconcile_tables
 
     left = Path(params["left"]).resolve()
@@ -275,6 +275,8 @@ def _reconcile_from_params(params: dict[str, Any]) -> dict[str, Any]:
         left_header_row=l_hr,
         right_header_row=r_hr,
         header_auto=bool(params.get("header_auto", False)),
+        no_replace_outputs=True,
+        verify_outputs=compact,
     )
 
 
@@ -312,7 +314,39 @@ def _as_list(val: Any) -> list[str]:
     return [str(val)]
 
 
-def _run_batch(raw_steps: Any) -> dict[str, Any]:
+_RECONCILE_DETAIL_FIELDS = (
+    "only_in_left", "only_in_right", "duplicate_keys_left",
+    "duplicate_keys_right", "field_diffs",
+)
+
+
+def _compact_batch_result(result: dict[str, Any], sample_limit: int = 3) -> dict[str, Any]:
+    """Drop bulky reconciliation rows only when a requested full report exists."""
+    compact = dict(result)
+    projected_steps: list[dict[str, Any]] = []
+    for original in result.get("steps", []):
+        step = dict(original)
+        if step.get("op") == "table-reconcile" and step.get("ok"):
+            artifacts = [step[key] for key in ("out_csv", "out_json") if step.get(key)]
+            if artifacts and all(Path(path).is_file() for path in artifacts):
+                samples: dict[str, list[Any]] = {}
+                for key in _RECONCILE_DETAIL_FIELDS:
+                    values = step.pop(key, [])
+                    samples[key] = values[:sample_limit]
+                step["detail_samples"] = samples
+                step["details_truncated"] = any(
+                    step.get(f"{key}_count", 0) > len(samples[key])
+                    for key in _RECONCILE_DETAIL_FIELDS
+                )
+                step["report_artifacts"] = artifacts
+        projected_steps.append(step)
+    compact["steps"] = projected_steps
+    return compact
+
+
+def _run_batch(raw_steps: Any, result_mode: str = "full") -> dict[str, Any]:
+    if result_mode not in ("full", "compact"):
+        raise ValueError("result_mode must be 'full' or 'compact'")
     if not isinstance(raw_steps, list) or not raw_steps:
         raise ValueError("batch --steps must be a non-empty JSON array")
 
@@ -352,7 +386,7 @@ def _run_batch(raw_steps: Any) -> dict[str, Any]:
             elif op == "file-undo":
                 res = _undo(argparse.Namespace(manifest=step["manifest"]))
             elif op == "table-reconcile":
-                res = _reconcile_from_params(step)
+                res = _reconcile_from_params(step, compact=result_mode == "compact")
             elif op in ("edit-text", "edit-csv"):
                 from edit_saved import edit
 
@@ -386,17 +420,24 @@ def _run_batch(raw_steps: Any) -> dict[str, Any]:
                     "file": str(p),
                     "bytes": file_size,
                     "truncated": file_size > max_bytes,
+                    "match_scope": "prefix" if file_size > max_bytes else "file",
                     "matched": matched,
                 }
                 if contains is None:
                     res["text"] = text
                 elif not matched:
-                    res["error"] = f"Expected text not found: {contains!r}"
+                    scope = " in the truncated prefix; the remainder was not checked" if file_size > max_bytes else ""
+                    res["error"] = f"Expected text not found{scope}: {contains!r}"
             else:
                 raise ValueError(f"Unsupported batch step op: {op!r}")
         except Exception as exc:
-            steps_out.append({"index": idx, "op": op, "ok": False, "error": str(exc)})
-            return {
+            failed_step = {"index": idx, "op": op, "ok": False, "error": str(exc)}
+            partial_artifacts = getattr(exc, "artifacts", None)
+            if partial_artifacts:
+                failed_step.update(partial_artifacts)
+                failed_step["report_artifacts"] = list(partial_artifacts.values())
+            steps_out.append(failed_step)
+            result = {
                 "ok": False,
                 "failed_index": idx,
                 "completed_count": idx,
@@ -405,12 +446,13 @@ def _run_batch(raw_steps: Any) -> dict[str, Any]:
                 "error": str(exc),
                 "steps": steps_out,
             }
+            return _compact_batch_result(result) if result_mode == "compact" else result
 
         res["index"] = idx
         res["op"] = op
         steps_out.append(res)
         if not res.get("ok", False):
-            return {
+            result = {
                 "ok": False,
                 "failed_index": idx,
                 "completed_count": idx,
@@ -419,8 +461,10 @@ def _run_batch(raw_steps: Any) -> dict[str, Any]:
                 "error": res.get("error", "step returned ok=false"),
                 "steps": steps_out,
             }
+            return _compact_batch_result(result) if result_mode == "compact" else result
 
-    return {"ok": True, "count": len(steps_out), "steps": steps_out}
+    result = {"ok": True, "count": len(steps_out), "steps": steps_out}
+    return _compact_batch_result(result) if result_mode == "compact" else result
 
 
 def main() -> None:
@@ -459,6 +503,8 @@ def main() -> None:
     rec.add_argument("--out-json")
     bt = sub.add_parser("batch", help="run multiple file/table/edit steps in a single Python process")
     bt.add_argument("--steps", required=True, help="JSON array string or path to JSON file")
+    bt.add_argument("--result-mode", choices=("full", "compact"), default="full",
+                    help="compact large reconciliation details only when a full report artifact was requested")
     args = parser.parse_args()
     start = time.perf_counter()
     try:
@@ -486,7 +532,7 @@ def main() -> None:
                 "out_json": args.out_json,
             })
         elif args.cmd == "batch":
-            result = _run_batch(parse_json_arg(args.steps))
+            result = _run_batch(parse_json_arg(args.steps), result_mode=args.result_mode)
         else:
             raise ValueError(f"Unknown command: {args.cmd}")
         result["elapsed_ms"] = round((time.perf_counter() - start) * 1000, 2)
