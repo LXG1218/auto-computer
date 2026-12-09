@@ -63,6 +63,7 @@ cd auto-computer
 
 - 安装 Antigravity 时用 `-Target antigravity`。通用客户端用 `-Target generic` 生成配置。`-Target all` 会为 Codex、Antigravity 与通用配置准备接入，Codex 自动注册仍需 CLI。
 - 新安装可用 `-HomeDir 'E:\Tools\AutoComputer'` 指定项目目录。升级沿用实际安装目录，保留原有适配、令牌、登录配置和本机规则，并接收本次发布随附的通用软件技巧。
+- 安装器默认使用已验证的 Playwright CLI `0.1.25`，已有同版会直接复用。`runtime.json` 记录实际工具路径、CLI 版本与本机运行时构建标识。升级后重新加载宿主 MCP，确认宿主使用该运行时。
 - 安装器末尾会运行环境自检，独立排障可以执行 `.\setup-auth.ps1 --check`。只有需要操作日常已登录的标签页时才需要配对扩展，已配对的浏览器可继续使用。
 
 ## 四个项目的应用场景对比

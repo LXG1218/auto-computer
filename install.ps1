@@ -43,6 +43,7 @@ function Copy-TreePreservingExtras([string]$Source, [string]$Destination, [strin
     $sourceRoot = (Resolve-Path -LiteralPath $Source).Path.TrimEnd('\')
     Get-ChildItem -LiteralPath $sourceRoot -Force -Recurse | ForEach-Object {
         $relative = $_.FullName.Substring($sourceRoot.Length).TrimStart('\')
+        if ($relative -match '(^|\\)__pycache__(\\|$)' -or $_.Extension -eq '.pyc') { return }
         $targetPath = Join-Path $Destination $relative
         if ($_.PSIsContainer) {
             New-Item -ItemType Directory -Force -Path $targetPath | Out-Null
@@ -94,6 +95,7 @@ function New-ServerConfig([string]$NodeCommand, [string]$PythonExe, [string]$Mcp
             env = [ordered]@{
                 AUTO_COMPUTER_HOME = $AcHome
                 AUTO_COMPUTER_PYTHON = $PythonExe
+                AUTO_COMPUTER_NODE = $NodeCommand
                 AUTO_COMPUTER_TOOLS_DIR = $ToolsDir
                 AUTO_COMPUTER_PROFILE_ROOT = (Join-Path $AcHome 'profiles')
                 AUTO_COMPUTER_ADAPTERS_DIR = (Join-Path $AcHome 'adapters')
@@ -173,10 +175,11 @@ $skillDir = Join-Path $HomeDir 'skills\auto-computer'
 $venvDir = Join-Path $HomeDir '.venv'
 $venvPy = Join-Path $venvDir 'Scripts\python.exe'
 $mcpDir = Join-Path $HomeDir 'mcp'
+$previousRuntime = [ordered]@{}
 if (Test-Path -LiteralPath (Join-Path $HomeDir 'runtime.json') -PathType Leaf) {
-    $runtimeState = Read-JsonObject (Join-Path $HomeDir 'runtime.json')
-    if (-not $PythonExe -and $runtimeState.python) { $PythonExe = [string]$runtimeState.python }
-    if (-not $ToolsDir -and $runtimeState.tools) { $ToolsDir = [string]$runtimeState.tools }
+    $previousRuntime = Read-JsonObject (Join-Path $HomeDir 'runtime.json')
+    if (-not $PythonExe -and $previousRuntime.python) { $PythonExe = [string]$previousRuntime.python }
+    if (-not $ToolsDir -and $previousRuntime.tools) { $ToolsDir = [string]$previousRuntime.tools }
 }
 $toolsDir = if ($ToolsDir) { [System.IO.Path]::GetFullPath($ToolsDir) } else { Join-Path $HomeDir 'tools' }
 
@@ -206,27 +209,42 @@ if (-not $PythonExe -or $InstallPythonDeps) {
 } else { Write-Host '[2/5] Reusing existing Python packages (pass -InstallPythonDeps to install requirements).' }
 
 $nodeCmd = Get-Command node -ErrorAction SilentlyContinue
+$previousNode = [string]$previousRuntime.node
+$nodeExec = if ($previousNode -and (Test-Path -LiteralPath $previousNode -PathType Leaf)) { $previousNode } elseif ($nodeCmd) { $nodeCmd.Source } else { 'node' }
 $npmCmd = Get-Command npm.cmd -ErrorAction SilentlyContinue
 if (-not $npmCmd) { $npmCmd = Get-Command npm -ErrorAction SilentlyContinue }
-if (-not $SkipNode -and $nodeCmd -and $npmCmd) {
-    Write-Host '[3/5] Updating optional Node browser packages...'
-    $pwDir = Join-Path $toolsDir 'playwright'
+$pwDir = Join-Path $toolsDir 'playwright'
+$stagedCli = Join-Path $pwDir 'node_modules\@playwright\cli\playwright-cli.js'
+$cliPackage = Join-Path $pwDir 'node_modules\@playwright\cli\package.json'
+$pinnedCliVersion = '0.1.25'
+$stagedCliVersion = $null
+if (Test-Path -LiteralPath $stagedCli -PathType Leaf) {
+    try { $stagedCliVersion = [string](Read-JsonObject $cliPackage).version } catch { Write-Warning 'Existing Playwright CLI package metadata could not be read.' }
+}
+if ($SkipNode) {
+    Write-Host '[3/5] Skipping Node packages (-SkipNode).'
+} elseif ($stagedCliVersion -eq $pinnedCliVersion) {
+    Write-Host "[3/5] Reusing Playwright CLI $stagedCliVersion"
+} elseif ($nodeCmd -and $npmCmd) {
+    Write-Host "[3/5] Installing Playwright CLI $pinnedCliVersion..."
     New-Item -ItemType Directory -Force -Path $pwDir | Out-Null
     if (-not (Test-Path -LiteralPath (Join-Path $pwDir 'package.json'))) { [System.IO.File]::WriteAllText((Join-Path $pwDir 'package.json'), '{"private":true}', $utf8NoBom) }
-    & $npmCmd.Source --prefix $pwDir install --no-audit --no-fund @playwright/cli
+    & $npmCmd.Source --prefix $pwDir install --save-exact --no-audit --no-fund "@playwright/cli@$pinnedCliVersion"
     if ($LASTEXITCODE -ne 0) { throw 'Could not install @playwright/cli.' }
-} elseif ($SkipNode) { Write-Host '[3/5] Skipping Node packages (-SkipNode).' }
-else { Write-Warning 'Node.js/npm not found; the Edge MCP will need Node.js. Desktop and skill CLI remain usable.' }
+    $stagedCliVersion = [string](Read-JsonObject $cliPackage).version
+} else { Write-Warning 'Node.js/npm not found; the Edge MCP will need Node.js. Desktop and skill CLI remain usable.' }
 
 Write-Host '[4/5] Updating runtime, skill, and MCP configuration...'
-foreach ($name in @('desktop_mcp.py', 'edge_mcp.cjs', 'foreground_guard.py', 'foreground_input.py', 'pointer_visual.py', 'pointer_particles.py', 'native_cursor_preview.py')) {
+$mcpFiles = @('desktop_mcp.py', 'edge_mcp.cjs', 'foreground_guard.py', 'foreground_input.py', 'pointer_visual.py', 'pointer_particles.py', 'native_cursor_preview.py')
+foreach ($name in $mcpFiles) {
     $dst = Join-Path $mcpDir $name
     Save-ExistingFile $dst $backupRoot (Join-Path 'mcp' $name)
     Copy-Item -LiteralPath (Join-Path $repoRoot (Join-Path 'mcp' $name)) -Destination $dst -Force
 }
-Copy-TreePreservingExtras $skillSrc $skillDir $backupRoot
+Copy-TreePreservingExtras $skillSrc $skillDir (Join-Path $backupRoot 'runtime-skill')
 $env:AUTO_COMPUTER_HOME = $HomeDir
 $env:AUTO_COMPUTER_PYTHON = $venvPy
+$env:AUTO_COMPUTER_NODE = $nodeExec
 $env:AUTO_COMPUTER_TOOLS_DIR = $toolsDir
 if (-not $NoUserEnv) {
     [Environment]::SetEnvironmentVariable('AUTO_COMPUTER_HOME', $HomeDir, 'User')
@@ -236,12 +254,29 @@ $runtimeState = [ordered]@{
     home = $HomeDir
     python = $venvPy
     tools = $toolsDir
+    node = $nodeExec
+    playwright_cli_version = $stagedCliVersion
     adapters = (Join-Path $HomeDir 'adapters')
     skill = $skillDir
     setup_auth = (Join-Path $HomeDir 'setup-auth.ps1')
     pair_browser = (Join-Path $HomeDir 'pair-browser.cmd')
 }
-[System.IO.File]::WriteAllText((Join-Path $HomeDir 'runtime.json'), (ConvertTo-McpJson $runtimeState), $utf8NoBom)
+$buildFiles = @($mcpFiles | ForEach-Object { Get-Item -LiteralPath (Join-Path $mcpDir $_) })
+$buildFiles += @(Get-ChildItem -LiteralPath $skillSrc -Recurse -File | Where-Object { $_.FullName -notmatch '(^|\\)__pycache__(\\|$)' -and $_.Extension -ne '.pyc' } | Sort-Object FullName)
+$buildHasher = [System.Security.Cryptography.SHA256]::Create()
+try {
+    $buildManifest = ($buildFiles | ForEach-Object {
+        $inputStream = [System.IO.File]::OpenRead($_.FullName)
+        try { [BitConverter]::ToString($buildHasher.ComputeHash($inputStream)) }
+        finally { $inputStream.Dispose() }
+    }) -join "\n"
+    $runtimeState.build_id = ([BitConverter]::ToString($buildHasher.ComputeHash($utf8NoBom.GetBytes($buildManifest)))).Replace('-', '').ToLowerInvariant()
+} finally {
+    $buildHasher.Dispose()
+}
+$runtimePath = Join-Path $HomeDir 'runtime.json'
+Save-ExistingFile $runtimePath $backupRoot 'runtime\runtime.json'
+[System.IO.File]::WriteAllText($runtimePath, (ConvertTo-McpJson $runtimeState), $utf8NoBom)
 
 foreach ($supportFile in @('setup-auth.ps1', 'pair-browser.cmd')) {
     $sourceFile = Join-Path $repoRoot $supportFile
@@ -255,9 +290,8 @@ foreach ($supportFile in @('setup-auth.ps1', 'pair-browser.cmd')) {
 $skillTargets = @()
 if ($Target -in @('all', 'antigravity')) { $skillTargets += [pscustomobject]@{ Name='antigravity'; Path=(Join-Path $env:USERPROFILE '.gemini\config\skills\auto-computer') } }
 if ($Target -in @('all', 'codex')) { $skillTargets += [pscustomobject]@{ Name='codex'; Path=(Join-Path $env:USERPROFILE '.codex\skills\auto-computer') } }
-foreach ($targetSkill in $skillTargets) { Copy-TreePreservingExtras $skillSrc $targetSkill.Path $backupRoot }
+foreach ($targetSkill in $skillTargets) { Copy-TreePreservingExtras $skillSrc $targetSkill.Path (Join-Path $backupRoot $targetSkill.Name) }
 
-$nodeExec = if ($nodeCmd) { $nodeCmd.Source } else { 'node' }
 $servers = New-ServerConfig $nodeExec $venvPy $mcpDir $skillDir $HomeDir $toolsDir
 if (-not $SkipMcpConfig -and $Target -in @('all', 'antigravity')) {
     $antigravityConfig = Join-Path $env:USERPROFILE '.gemini\config\mcp_config.json'
@@ -287,6 +321,8 @@ Invoke-Python @($venvPy) @('-X','utf8',$checkScript,'--check')
 
 Write-Host "`nInstall complete. Persistent machine dirs preserved (adapters, secrets, profiles, local-rules.md)."
 Write-Host "Standalone skill dir: $skillDir"
+Write-Host "Runtime build: $($runtimeState.build_id)"
+if (Test-Path -LiteralPath $backupRoot -PathType Container) { Write-Host "Upgrade backups: $backupRoot" }
 if ($Target -in @('all','codex')) { Write-Host 'Codex MCP registered via codex mcp add.' }
 if ($Target -in @('all','generic')) { Write-Host "Generic stdio MCP config: $(Join-Path $HomeDir 'mcp-config.json')" }
 Write-Host 'Note: Restart or reload your host MCP session (Antigravity / Codex) so updated MCP tool schemas take effect.'

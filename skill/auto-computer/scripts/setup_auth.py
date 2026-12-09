@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import importlib.util
+import json
 import os
 import shutil
 import subprocess
@@ -45,7 +46,7 @@ def _tool_status() -> dict[str, Any]:
     tools = get_tools_dir()
     ensure_comtypes_overlay()
 
-    node_exe = shutil.which("node")
+    node_exe = shutil.which(os.environ.get("AUTO_COMPUTER_NODE") or "node")
     node_ver = None
     if node_exe:
         try:
@@ -59,6 +60,21 @@ def _tool_status() -> dict[str, Any]:
         os.environ.get("AUTO_COMPUTER_PLAYWRIGHT_CLI", "").strip()
         or str(tools / "playwright" / "node_modules" / "@playwright" / "cli" / "playwright-cli.js")
     )
+    cli_version = None
+    if playwright_cli.is_file():
+        try:
+            version = json.loads(playwright_cli.with_name("package.json").read_text(encoding="utf-8")).get("version")
+            if isinstance(version, str):
+                cli_version = version
+        except (OSError, UnicodeError, ValueError, AttributeError):
+            pass
+    build_id = None
+    try:
+        saved = json.loads((ac_home / "runtime.json").read_text(encoding="utf-8-sig")).get("build_id")
+        if isinstance(saved, str):
+            build_id = saved
+    except (OSError, UnicodeError, ValueError, AttributeError):
+        pass
     winapp_env = os.environ.get("AUTO_COMPUTER_WINAPP", "").strip()
     winapp_exe = Path(winapp_env) if winapp_env else (tools / "winapp" / "winapp.exe")
     if not winapp_exe.is_file():
@@ -68,6 +84,7 @@ def _tool_status() -> dict[str, Any]:
 
     return {
         "home": str(ac_home),
+        "buildId": build_id,
         "toolsDir": str(tools),
         "python": {
             "executable": sys.executable,
@@ -82,6 +99,7 @@ def _tool_status() -> dict[str, Any]:
             "executable": node_exe,
             "version": node_ver,
             "playwrightCli": playwright_cli.is_file(),
+            "playwrightCliVersion": cli_version,
         },
         "optionalBinaries": {
             "winapp": str(winapp_exe) if winapp_exe.is_file() else None,

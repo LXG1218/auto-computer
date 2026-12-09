@@ -56,7 +56,22 @@ class SetupAndUpgradeTests(unittest.TestCase):
             local_rules.write_bytes(rules_bytes)
 
             install_ps1 = REPO_ROOT / "install.ps1"
-            tools_dir = r"E:\CodexTools\AutoComputerCandidate"
+            tools_dir = home_dir / "tools"
+            overlay_dir = os.environ.get("AUTO_COMPUTER_OVERLAY", "").strip()
+            if not overlay_dir:
+                candidate = setup_auth.get_tools_dir() / "python-overlays"
+                if (candidate / "comtypes").is_dir():
+                    overlay_dir = str(candidate)
+            child_env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}
+            if overlay_dir:
+                child_env["AUTO_COMPUTER_OVERLAY"] = overlay_dir
+            cli_dir = tools_dir / "playwright" / "node_modules" / "@playwright" / "cli"
+            cli_dir.mkdir(parents=True)
+            (cli_dir / "package.json").write_text('{"version":"0.1.25"}', encoding="utf-8")
+            (cli_dir / "playwright-cli.js").write_text("// fixture\n", encoding="utf-8")
+            other_server = {"command": "example", "args": ["--example"]}
+            generic_path = home_dir / "mcp-config.json"
+            generic_path.write_text(json.dumps({"mcpServers": {"unrelated": other_server}}), encoding="utf-8")
             cmd = [
                 "powershell.exe",
                 "-NoProfile",
@@ -71,14 +86,22 @@ class SetupAndUpgradeTests(unittest.TestCase):
                 "-PythonExe",
                 sys.executable,
                 "-ToolsDir",
-                tools_dir if Path(tools_dir).is_dir() else str(home_dir / "tools"),
-                "-SkipNode",
+                str(tools_dir),
                 "-NoUserEnv",
             ]
+            builds = []
             for run_idx in range(2):
-                proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60)
+                run_args = cmd + (["-SkipNode"] if run_idx == 0 else [])
+                proc = subprocess.run(run_args, env=child_env, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60)
                 self.assertEqual(0, proc.returncode, msg=f"Run {run_idx + 1} failed:\n{proc.stdout}\n{proc.stderr}")
+                runtime = json.loads((home_dir / "runtime.json").read_text(encoding="utf-8"))
+                builds.append(runtime["build_id"])
+                self.assertEqual("0.1.25", runtime["playwright_cli_version"])
+                if run_idx:
+                    self.assertIn("Reusing Playwright CLI 0.1.25", proc.stdout)
 
+            self.assertRegex(builds[0], r"^[0-9a-f]{64}$")
+            self.assertEqual(builds[0], builds[1])
             self.assertEqual(adapter_bytes, adapter_file.read_bytes())
             self.assertEqual(secret_bytes, secret_file.read_bytes())
             self.assertEqual(kept_bytes, kept_file.read_bytes())
@@ -86,6 +109,7 @@ class SetupAndUpgradeTests(unittest.TestCase):
             self.assertTrue((home_dir / "pair-browser.cmd").is_file())
             self.assertTrue((home_dir / "setup-auth.ps1").is_file())
             config = json.loads((home_dir / "mcp-config.json").read_text(encoding="utf-8"))
+            self.assertEqual(other_server, config["mcpServers"]["unrelated"])
             browser_env = config["mcpServers"]["edge-devtools"]["env"]
             self.assertEqual(Path(sys.executable), Path(browser_env["AUTO_COMPUTER_PYTHON"]))
             self.assertEqual(Path(cmd[cmd.index("-ToolsDir") + 1]), Path(browser_env["AUTO_COMPUTER_TOOLS_DIR"]))
