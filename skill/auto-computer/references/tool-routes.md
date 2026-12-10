@@ -17,6 +17,8 @@ $py = if ($env:AUTO_COMPUTER_PYTHON) { $env:AUTO_COMPUTER_PYTHON } else { $runti
 & $py .\scripts\run_task.py batch --steps '[{"op":"edit-csv","file":"D:\\Orders.csv","backup_root":"backups","key_column":"编号","key":"2609","column":"状态","before":"待核对","after":"已核对"},{"op":"read-text","file":"D:\\Orders.csv","contains":"2609"}]'
 ```
 - `edit_saved.py csv` 与 `batch` 中的 `edit-csv` 均支持 `--header-row` / `header_row`（非首行表头 CSV 可与 `table-reconcile` 保持一致）。
+- 合并同一目标的步骤。只做文本核验时传 `read-text.contains`；读取被截断且未命中时，只能判定已读取部分未命中。对账需要交付全量差异时保存并核验 `out_csv` 或 `out_json`。
+- 批次对账已指定完整报告时，可传 `batch --result-mode compact --steps <JSON>`。返回仍含统计、样例、报告路径和失败位置，批次内的 `$prev` / `$step[n]` 引用继续读取完整步骤结果。
 
 ## 域 2：网页自动化
 
@@ -32,7 +34,9 @@ $py = if ($env:AUTO_COMPUTER_PYTHON) { $env:AUTO_COMPUTER_PYTHON } else { $runti
 - 首选 `daily_browser_run`。例如 `{"browser":"edge","profile":"Default","url":"https://example.com/orders","actions":[{"op":"read","selector":"#order-count"}]}`。工具在获准会话中确认目标 URL 后才操作，并集中处理连接和断开。动作支持 `read`（支持 `as:"text"|"count"|"attribute"`，返回格式与专用浏览器一致）、`wait_for`、`read_list`、`click`、`fill`、`select`、`check`、`uncheck`。有动作时默认跳过额外摘要。
 - 默认使用已配对的日常浏览器配置。打开网址时传 `open_site:true`，允许在同一配置中导航空白页。继续已有对话、表单或草稿时保留默认的精确 URL 匹配。
 - 收到 `foreground_handoff_required` 时由 Agent 接手恢复。先用 `windows-uia` 检查同一浏览器配置里目标页是否已打开。打开新网站时可以用该 Chrome/Edge 的可执行文件传 `--profile-directory=<配置目录>` 和目标网址，或借用已核实配置的窗口打开网址。继续已有对话时通过浏览器界面找原标签，核对完整网址并保留草稿；无法确认原标签时报告缺失。页面与所需控件就绪后优先交回后台，仍无法后台接手时用已有前台流程短暂完成。只有需要本人验证时才请用户操作。
+- 已核实目标 profile、标签与 HWND 对应关系，且只需恢复绘制时，先用 `windows-uia.window_lifecycle(action="restore", hwnd, pid, bounds)` 无激活恢复窗口。优先重试后台读取或尚未执行的动作。结束时用同一 MCP 的 `window_lifecycle(action="finish", lease_id)` 归还窗口状态。窗口本来未最小化、焦点变化或用户已接管时，按返回结果继续，保留用户当前状态。
 - 若返回 `needs_readback`，先核对实际状态，再决定如何继续。已完成的写操作不得重复。
+- 若保存、发送或导出后跳页或读回失败，先查原账号里的回执或落盘文件。只有确定尚未执行的动作才能改用其他路线。
 - MCP 不可用时走 CLI。`reconnect` 本身会检查状态。`status` 用于排障。
 
 ```powershell
@@ -44,8 +48,10 @@ $py = if ($env:AUTO_COMPUTER_PYTHON) { $env:AUTO_COMPUTER_PYTHON } else { $runti
 
 1. **`windows-uia` MCP（`mcp/desktop_mcp.py`）**：
    - 已知目标窗口和已验证绑定时，直接调用 `run_actions`。示例 `{"hwnd":"0x12345","binding_app":"Example","actions":[{"op":"invoke","binding":"apply"},{"op":"read","binding":"status","key":"name"}]}`。`binding_app` 用窗口所属进程名（省略 `.exe`），`binding` 用已登记的动作名。工具核对 PID 并要求绑定只命中一个控件。出现失败时按返回的步骤结果定向检查，再继续尚未完成的动作。
+   - MSAA 绑定仅做唯一的只读定位。Win32 绑定仅对已验证的原生编辑控件做 `set_value` 并读回。两条路线各用一个单动作调用。原先的 UIA 绑定继续支持批量。
    - 需要找控件时，先按进程 `list_windows`（Win32 进程内直查，不拉起 UIA 守护进程；默认已过滤输入法/0×0 噪声窗，必要时传 `include_hidden:true`），再用控件名或 ID 定向 `inspect_window`。重复查看同一窗口、同一筛选时可传上次完整结果的 `tree_id` 作 `delta_base`。后台执行仍强制 `AutoSetFocus=false`（空闲 10 分钟自动回收守护进程）。
    - **短暂借前台**：`foreground_desktop`（传 `foreground=true`、`expected_pid`、`expected_bounds`、`expected_foreground`）。`click`/`drag` 自动先检 `POINT_COVERED` 遮挡；所有输入动作自动触发 `foreground_guard.py` 屏幕边缘光晕、顶部窄提示条与 `Esc` 急停，动作完即收起。
+   - **无文字图标**：宿主具备看图能力时，可针对可见目标窗口调用 `foreground_desktop(action="screenshot", region=[x,y,width,height])`，坐标是窗口内物理像素。把候选图中位置加上 `screenBounds` 左上角与 `cropOffset`。有唯一候选后，用同一 MCP 实例的 `screenshotId` 调单点 `click_batch`。截图过期、遮挡、布局变化或用户接管时重新确认目标。点后检查页面／控件状态或输出文件。
    - **同窗多点前台点击**：先用 `foreground_desktop(action="screenshot")` 取得 `screenshotId`。已确认同一窗口里有多个稳定且互不影响的点击点时，一次调用 `action="click_batch"`，传 `screenshot_id`、按执行顺序排列的 `points=[[x,y],...]`（物理屏幕坐标）及前台核验参数。本机逐点复核并依次点击。用户接管或目标发生变化时，按返回的部分执行结果核验已完成的动作，再用新截图规划剩余点。动作间确需等待界面稳定时才传 `interval_ms`。
    - **静默启动**：`launch_registered_app(id)` 仅启动 `%AUTO_COMPUTER_HOME%\adapters\launch\<id>.json` 已核验应用（`SW_SHOWMINNOACTIVE`）。
    - **自绘无控件桌面应用（如微信 4.x `Weixin`、QQ/钉钉/飞书/千牛等）**：
