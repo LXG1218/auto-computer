@@ -1543,12 +1543,15 @@ class V14OptimizationsTests(unittest.TestCase):
                 self.assertFalse(res_c["ok"])
                 self.assertEqual("cancelled", res_c["reason"])
                 self.assertTrue(res_c["needs_readback"])
-                self.assertTrue(detach_flag.is_file())
+                self.assertTrue(res_c["detach_cleanup"]["scheduled"])
                 self.assertFalse(done_flag.exists())
             finally:
                 if proc.stdin:
                     proc.stdin.close()
                 proc.wait(timeout=10)
+            self.assertTrue(detach_flag.is_file())
+            self.assertIn("--owner-request-id", detach_flag.read_text(encoding="utf-8"))
+            self.assertFalse(done_flag.exists())
 
             # Part B: total_timeout_ms stops daily helper and invokes detach
             detach_flag.unlink(missing_ok=True)
@@ -2464,7 +2467,9 @@ const fn = eval('(' + process.argv[1] + ')');
 const targetPage = {
   url: () => process.argv[2],
   isClosed: () => false,
+  waitForLoadState: async () => {},
   locator: (sel) => ({
+    waitFor: async () => {},
     count: async () => (elements[sel] || []).length,
     evaluate: async (cb, arg) => {
       const list = elements[sel] || [];

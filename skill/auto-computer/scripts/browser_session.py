@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+import hashlib
 import getpass
 import json
 import os
@@ -12,6 +13,8 @@ import subprocess
 import sys
 import tempfile
 import time
+from contextlib import ExitStack, contextmanager
+from ctypes import wintypes
 from pathlib import Path
 from typing import Any
 
@@ -68,6 +71,77 @@ def _profile_slug(profile: str) -> str:
 def _default_session(browser: str, profile: str) -> str:
     suffix = "default" if profile.casefold() == "default" else f"p-{_profile_slug(profile)}"
     return f"auto-computer-{browser}-{suffix}"
+
+
+def _scope_key(browser: str, profile: str) -> str:
+    return hashlib.sha256(f"{getpass.getuser().casefold()}|{browser.casefold()}|{profile.casefold()}".encode("utf-8")).hexdigest()
+
+
+def _owner_path(browser: str, profile: str) -> Path:
+    return get_auto_computer_home() / "runtime" / "browser-session-owners" / f"{_scope_key(browser, profile)}.json"
+
+
+@contextmanager
+def _session_scope_lock(browser: str, profile: str, timeout_ms: int = 0):
+    """Serialize profile session lifecycle across independent MCP/helper processes."""
+    if os.name != "nt":
+        yield True
+        return
+    name = f"Local\\AutoComputer-Browser-{_scope_key(browser, profile)}"
+    kernel32 = ctypes.windll.kernel32
+    kernel32.CreateMutexW.argtypes = (wintypes.LPVOID, wintypes.BOOL, wintypes.LPCWSTR)
+    kernel32.CreateMutexW.restype = wintypes.HANDLE
+    kernel32.WaitForSingleObject.argtypes = (wintypes.HANDLE, wintypes.DWORD)
+    kernel32.WaitForSingleObject.restype = wintypes.DWORD
+    kernel32.ReleaseMutex.argtypes = (wintypes.HANDLE,)
+    kernel32.ReleaseMutex.restype = wintypes.BOOL
+    kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
+    kernel32.CloseHandle.restype = wintypes.BOOL
+    handle = kernel32.CreateMutexW(None, False, name)
+    if not handle:
+        raise OSError("Could not create the browser profile ownership mutex")
+    try:
+        deadline = time.monotonic() + max(0, int(timeout_ms)) / 1000
+        result = kernel32.WaitForSingleObject(handle, max(0, int(timeout_ms)))
+        if result not in (0, 0x80):
+            yield False
+            return
+        if timeout_ms > 0 and time.monotonic() >= deadline:
+            kernel32.ReleaseMutex(handle)
+            yield False
+            return
+        try:
+            yield True
+        finally:
+            kernel32.ReleaseMutex(handle)
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+def _owner_record(browser: str, profile: str) -> dict[str, Any] | None:
+    try:
+        value = json.loads(_owner_path(browser, profile).read_text(encoding="utf-8"))
+        return value if isinstance(value, dict) else None
+    except (OSError, json.JSONDecodeError):
+        return None
+
+
+def _write_owner(browser: str, profile: str, request_id: str, session: str, *, detachable: bool = False) -> None:
+    path = _owner_path(browser, profile)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    _atomic_write(path, json.dumps({"request_id": request_id, "session": session, "detachable": detachable}, separators=(",", ":")).encode("utf-8"))
+
+
+def _clear_owner(browser: str, profile: str, request_id: str) -> bool:
+    path = _owner_path(browser, profile)
+    record = _owner_record(browser, profile)
+    if not record or record.get("request_id") != request_id:
+        return False
+    try:
+        path.unlink()
+    except FileNotFoundError:
+        pass
+    return True
 
 
 def _normalize_token(value: str) -> str | None:
@@ -280,13 +354,19 @@ def _captions_equivalent(before_caption: str, after_caption: str) -> bool:
 def _foreground_result(before: dict[str, Any] | None, after: dict[str, Any] | None) -> tuple[str, bool | None]:
     if before is None or after is None:
         return "unavailable", None
-    preserved = before.get("foreground_hwnd") == after.get("foreground_hwnd")
+    same_window = before.get("foreground_hwnd") == after.get("foreground_hwnd")
     before_caption = before.get("target_caption")
     after_caption = after.get("target_caption")
+    # Only treat a changed foreground as focus theft when the browser is the
+    # foreground after attach. Another app taking focus is a legitimate user
+    # action and should not make a background attach fail.
+    before_browser = before.get("foreground_is_browser", before_caption is not None)
+    after_browser = after.get("foreground_is_browser", after_caption is not None)
     caption_preserved = None
-    if before_caption is not None and after_caption is not None:
+    if before_browser and after_browser and before_caption is not None and after_caption is not None:
         caption_preserved = _captions_equivalent(before_caption, after_caption)
-    return ("preserved" if preserved else "changed"), caption_preserved
+    foreground_check = "changed" if after_browser and not same_window else "preserved"
+    return foreground_check, caption_preserved
 
 
 def _profile_root(browser: str, profile: str) -> Path:
@@ -611,7 +691,7 @@ def _reconnect(
         and attached.get("compatible")
     )
     error = None
-    fg_ok = (not strict_foreground) or (foreground_check == "preserved" and caption_preserved is not False)
+    fg_ok = (not strict_foreground) or (foreground_check != "changed" and foreground_check != "unavailable" and caption_preserved is not False)
     if proc.returncode != 0:
         error = f"Playwright CLI attach failed: {attach_diag}" if attach_diag else "Playwright CLI attach failed; output was suppressed"
     elif not session_verified:
@@ -674,7 +754,13 @@ def _detach(
     *,
     detach_all: bool = False,
     close_blank_tabs: bool = False,
+    owner_request_id: str | None = None,
 ) -> dict[str, Any]:
+    if owner_request_id is not None:
+        record = _owner_record(browser, profile)
+        if (not record or record.get("request_id") != owner_request_id
+                or record.get("session") != session or record.get("detachable") is not True):
+            return {"ok": True, "skipped": True, "skip_reason": "session_owner_changed", "detached": []}
     data = _cli_list()
     open_sessions = _open_browser_sessions(data, browser)
     if detach_all:
@@ -749,6 +835,8 @@ def main() -> None:
         cmd.add_argument("--profile", default="Default")
         if name != "save-token":
             cmd.add_argument("--session", default=None)
+        if name == "detach":
+            cmd.add_argument("--owner-request-id", default=None)
         if name == "reconnect":
             cmd.add_argument("--strict-foreground", action="store_true")
         if name == "detach":
@@ -767,9 +855,50 @@ def main() -> None:
             if args.command == "status":
                 result = _status(args.browser, args.profile, args.session)
             elif args.command == "reconnect":
-                result = _reconnect(args.browser, args.profile, args.session, strict_foreground=bool(args.strict_foreground))
+                with _session_scope_lock(args.browser, args.profile, 6000) as acquired:
+                    result = (
+                        _reconnect(args.browser, args.profile, args.session, strict_foreground=bool(args.strict_foreground))
+                        if acquired else {"ok": False, "error": "profile_session_busy"}
+                    )
             else:
-                result = _detach(args.browser, args.profile, args.session, detach_all=bool(args.detach_all))
+                if args.owner_request_id:
+                    if not SESSION_RE.fullmatch(args.owner_request_id):
+                        raise ValueError("owner request identifier is invalid")
+                    with _session_scope_lock(args.browser, args.profile, 6000) as acquired:
+                        if not acquired:
+                            result = {"ok": False, "skipped": True, "skip_reason": "profile_session_busy", "detached": []}
+                        else:
+                            result = _detach(
+                                args.browser, args.profile, args.session,
+                                detach_all=False, owner_request_id=args.owner_request_id,
+                            )
+                            _clear_owner(args.browser, args.profile, args.owner_request_id)
+                else:
+                    if args.detach_all:
+                        open_for_browser = _open_browser_sessions(_cli_list(), args.browser)
+                        profile_values = {item.get("profile") for item in open_for_browser}
+                        if any(not isinstance(item, str) for item in profile_values):
+                            result = {"ok": False, "error": "profile_scope_unverified; no sessions were detached"}
+                        else:
+                            profiles = sorted(profile_values)
+                            deadline = time.monotonic() + 6
+                            with ExitStack() as locks:
+                                acquired = True
+                                for scoped_profile in profiles:
+                                    remaining = max(0, int((deadline - time.monotonic()) * 1000))
+                                    if not locks.enter_context(_session_scope_lock(args.browser, scoped_profile, remaining)):
+                                        acquired = False
+                                        break
+                                result = (
+                                    _detach(args.browser, args.profile, args.session, detach_all=True)
+                                    if acquired else {"ok": False, "error": "profile_session_busy; no sessions were detached"}
+                                )
+                    else:
+                        with _session_scope_lock(args.browser, args.profile, 6000) as acquired:
+                            result = (
+                                _detach(args.browser, args.profile, args.session, detach_all=False)
+                                if acquired else {"ok": False, "error": "profile_session_busy"}
+                            )
         result["elapsed_ms"] = round((time.perf_counter() - started) * 1000, 2)
         emit_json(result, 0 if result.get("ok") else 1)
     except Exception as exc:

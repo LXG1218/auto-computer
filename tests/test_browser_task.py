@@ -31,9 +31,10 @@ const makePage = (initial) => {
   let current = initial, navigations = 0;
   const p = {
     url: () => current, isClosed: () => false,
+    waitForLoadState: async () => {},
     goto: async (url) => { navigations++; current = url; },
     title: async () => 'Orders',
-    locator: () => ({ innerText: async () => '' }),
+    locator: () => ({ waitFor: async () => {}, innerText: async () => '' }),
   };
   p.context = () => ({ pages: () => pages });
   const pages = [p];
@@ -86,6 +87,126 @@ const makePage = (initial) => {
         self.assertIn("\"actions\":[]", navigation_code)
         self.assertIn("\"open_site\":false", action_code)
         self.assertIn("\"op\":\"click\"", action_code)
+
+    def test_open_site_and_read_only_actions_share_one_run_code(self):
+        with (
+            mock.patch.object(browser_task, "_cli_version", return_value=(0, 1, 25)),
+            mock.patch.object(browser_task.sessions, "_status", return_value={"can_reconnect_in_background": True, "supports_native_background_flag": True}),
+            mock.patch.object(browser_task.sessions, "_reconnect", return_value={"ok": True, "session_verified": True}),
+            mock.patch.object(browser_task.sessions, "_detach", return_value={"ok": True}),
+            mock.patch.object(browser_task, "_command", return_value='{"ok":true,"available":true,"verified_url":"https://shop.example/orders","steps":[{"op":"read","text":"ok"}]}') as command,
+        ):
+            result = browser_task.run_task({
+                "url": "https://shop.example/orders", "open_site": True,
+                "actions": [{"op": "read", "selector": "#status"}], "read_summary": False,
+            })
+        self.assertTrue(result["ok"], result)
+        command.assert_called_once()
+        code = command.call_args.args[3]
+        self.assertIn("\"open_site\":true", code)
+        self.assertIn("\"op\":\"read\"", code)
+
+    def test_open_site_cannot_navigate_blank_in_a_borrowed_session(self):
+        with (
+            mock.patch.object(browser_task, "_cli_version", return_value=(0, 1, 25)),
+            mock.patch.object(browser_task.sessions, "_status", return_value={
+                "open_browser_sessions": [{"profile": "Default", "name": "external", "attached": True, "compatible": True}],
+            }),
+            mock.patch.object(browser_task.sessions, "_detach") as detach,
+            mock.patch.object(browser_task, "_command", return_value='{"ok":false,"reason":"target_tab_unavailable","steps":[]}') as command,
+        ):
+            result = browser_task.run_task({"url": "https://shop.example/orders", "open_site": True, "actions": []})
+        self.assertIn("\"open_site\":false", command.call_args.args[3])
+        self.assertFalse(result["ok"])
+        detach.assert_not_called()
+
+    def test_write_followed_by_url_change_or_throw_requires_readback(self):
+        code = browser_task._task_code("https://shop.example/orders", [
+            {"op": "click", "selector": "#submit"}, {"op": "read", "selector": "#receipt"},
+        ], False)
+        harness = r"""
+let clicks = 0;
+let current = 'https://shop.example/orders';
+const page = {
+  url: () => current, isClosed: () => false,
+  waitForLoadState: async () => {},
+  locator: selector => ({
+    waitFor: async () => {},
+    click: async () => { clicks++; current = 'https://shop.example/next'; },
+    evaluate: async () => 'receipt',
+  }),
+  context: () => ({ pages: () => [page] }),
+};
+const fn = eval('(' + process.argv[1] + ')');
+fn(page).then(res => process.stdout.write(JSON.stringify({ res, clicks })));
+"""
+        proc = subprocess.run(["node", "-e", harness, code], capture_output=True, text=True, encoding="utf-8", timeout=15, check=True)
+        payload = json.loads(proc.stdout)
+        self.assertEqual(1, payload["clicks"])
+        self.assertEqual("page_url_changed", payload["res"]["reason"])
+        self.assertTrue(payload["res"]["needs_readback"])
+        self.assertEqual({"op": "click", "ok": True}, payload["res"]["steps"][0])
+
+    def test_open_site_navigation_timeout_after_url_change_is_unknown(self):
+        code = browser_task._task_code("https://shop.example/orders", [{"op": "read", "selector": "#status"}], False, open_site=True)
+        harness = r"""
+let current = 'about:blank';
+let readCount = 0;
+const page = {
+  url: () => current, isClosed: () => false,
+  goto: async url => { current = url; throw new Error('navigation timed out after commit'); },
+  context: () => ({ pages: () => [page] }),
+  locator: () => ({ waitFor: async () => {}, evaluate: async () => { readCount++; return 'ok'; } }),
+};
+const fn = eval('(' + process.argv[1] + ')');
+fn(page).then(res => process.stdout.write(JSON.stringify({ res, readCount })));
+"""
+        proc = subprocess.run(["node", "-e", harness, code], capture_output=True, text=True, encoding="utf-8", timeout=15, check=True)
+        payload = json.loads(proc.stdout)
+        self.assertEqual("open_site_result_unknown", payload["res"]["reason"])
+        self.assertTrue(payload["res"]["needs_readback"])
+        self.assertEqual(0, payload["readCount"])
+
+    def test_background_page_readiness_is_bounded_and_fails_before_actions(self):
+        code = browser_task._task_code(
+            "https://shop.example/orders", [{"op": "click", "selector": "#submit"}], False,
+        )
+        harness = r"""
+let readinessTimeout;
+let clicked = false;
+const page = {
+  url: () => 'https://shop.example/orders', isClosed: () => false,
+  waitForLoadState: async (_state, options) => { readinessTimeout = options.timeout; },
+  locator: (selector) => ({
+    waitFor: async () => { throw new Error('background document not ready'); },
+    click: async () => { clicked = true; },
+  }),
+  context: () => ({ pages: () => [page] }),
+};
+const fn = eval('(' + process.argv[1] + ')');
+fn(page).then(res => process.stdout.write(JSON.stringify({ res, readinessTimeout, clicked })));
+"""
+        proc = subprocess.run(["node", "-e", harness, code], capture_output=True, text=True, encoding="utf-8", timeout=15, check=True)
+        result = json.loads(proc.stdout)
+        self.assertEqual(5000, result["readinessTimeout"])
+        self.assertFalse(result["clicked"])
+        self.assertEqual("target_page_not_ready", result["res"]["reason"])
+        self.assertEqual([], result["res"]["steps"])
+
+    def test_attach_failure_returns_same_profile_safe_handoff(self):
+        with (
+            mock.patch.object(browser_task, "_cli_version", return_value=(0, 1, 25)),
+            mock.patch.object(browser_task.sessions, "_status", return_value={"can_reconnect_in_background": True, "supports_native_background_flag": True, "blockers": []}),
+            mock.patch.object(browser_task.sessions, "_reconnect", return_value={"ok": False, "session_verified": True, "error": "Foreground window changed during attach"}),
+            mock.patch.object(browser_task.sessions, "_detach", return_value={"ok": True}),
+            mock.patch.object(browser_task, "_command") as command,
+        ):
+            result = browser_task.run_task({"browser": "edge", "profile": "Profile 2", "url": "https://shop.example/orders", "actions": [{"op": "click", "selector": "#submit"}]})
+        command.assert_not_called()
+        handoff = result["foreground_handoff_required"]
+        self.assertTrue(handoff["preserve_original_tab_and_draft"])
+        self.assertTrue(handoff["safe_to_retry_after_foreground_attach"])
+        self.assertEqual("Profile 2", handoff["fallback"]["profile"])
 
     def test_open_site_failure_returns_handoff_without_running_actions(self):
         with (
@@ -279,7 +400,9 @@ const fn = eval('(' + process.argv[1] + ')');
 const targetPage = {
   url: () => 'https://shop.example/orders',
   isClosed: () => false,
+  waitForLoadState: async () => {},
   locator: (sel) => ({
+    waitFor: async () => {},
     count: async () => (elements[sel] || []).length,
     evaluate: async (cb, arg) => {
       const list = elements[sel] || [];
@@ -343,7 +466,7 @@ fn(blankPage).then(res => { process.stdout.write(JSON.stringify({ res, closedUrl
         ):
             res = browser_task.run_task({"browser": "edge", "profile": "Default", "url": "https://shop.example/orders", "read_summary": False})
         self.assertTrue(res["detached"])
-        detach.assert_called_once_with("edge", "Default", browser_task.sessions._default_session("edge", "Default"), close_blank_tabs=False)
+        detach.assert_called_once_with("edge", "Default", browser_task.sessions._default_session("edge", "Default"), close_blank_tabs=False, owner_request_id=mock.ANY)
 
 
 if __name__ == "__main__":

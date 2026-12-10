@@ -6,6 +6,7 @@
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
+const crypto = require("node:crypto");
 const readline = require("node:readline");
 const { spawn } = require("node:child_process");
 
@@ -1505,7 +1506,10 @@ async function callTool(name, args, reqCtx = null) {
     const res = await runDailyBrowser(args, reqCtx, Math.max(1, overallDeadline - Date.now()));
     if (res && (res.reason === "cancelled" || res.reason === "timeout")) return res;
     if (reqCtx && reqCtx.cancelled) {
-      return { ok: false, available: false, reason: "cancelled", error: reqCtx.reason || "Cancelled by client", needs_readback: false };
+      return { ...(res && typeof res === "object" ? res : {}), ok: false, available: false,
+        reason: "cancelled", error: reqCtx.reason || "Cancelled by client",
+        needs_readback: Boolean(res && res.needs_readback),
+        ...(res && res.result_unknown ? { result_unknown: true } : {}) };
     }
     if (res && res.ok === false && args.fallback_to_kept === true && res.needs_readback !== true && res.available === false) {
       const keptBrowser = args.browser || "chrome";
@@ -2044,7 +2048,7 @@ function resolveDailyHelper() {
   return candidates.find((p) => fs.existsSync(p)) || null;
 }
 
-function bestEffortDetachDaily(helperPath, browser, profile) {
+function bestEffortDetachDaily(helperPath, browser, profile, requestId) {
   const sessionCandidates = [
     ...(helperPath ? [path.join(path.dirname(helperPath), "browser_session.py")] : []),
     path.join(__dirname, "..", "skill", "auto-computer", "scripts", "browser_session.py"),
@@ -2057,7 +2061,8 @@ function bestEffortDetachDaily(helperPath, browser, profile) {
     try { python = dailyBrowserPython(); } catch { resolve({ attempted: false, ok: false }); return; }
     const child = spawn(
       python,
-      ["-X", "utf8", sessionScript, "detach", "--browser", browser, "--profile", profile],
+      ["-X", "utf8", sessionScript, "detach", "--browser", browser, "--profile", profile,
+        "--owner-request-id", requestId],
       { stdio: ["ignore", "ignore", "ignore"], windowsHide: true }
     );
     let done = false;
@@ -2077,8 +2082,10 @@ function runDailyBrowser(args, reqCtx = null, timeoutMs = 60000) {
   const helper = resolveDailyHelper();
   if (!helper) throw new BridgeError("Daily browser helper browser_task.py not found");
   const hasWrite = Array.isArray(args.actions) && args.actions.some((a) => isWriteOp(a && (a.op || a.action || a.type)));
+  const mayHaveChanged = hasWrite || args.open_site === true;
   const browserName = args.browser || "chrome";
   const profileName = args.profile || "Default";
+  const requestId = crypto.randomUUID().replace(/-/g, "");
   if (reqCtx && reqCtx.cancelled) {
     return Promise.resolve({
       ok: false,
@@ -2108,30 +2115,20 @@ function runDailyBrowser(args, reqCtx = null, timeoutMs = 60000) {
       if (settled || cancelling || timedOut) return;
       cancelling = true;
       killProcessTree(child);
-      bestEffortDetachDaily(helper, browserName, profileName).then((detach_cleanup) => {
-        finish(resolve, {
-          ok: false,
-          reason: "cancelled",
-          error: (reqCtx && reqCtx.reason) || "Cancelled by client",
-          needs_readback: hasWrite,
-          detach_cleanup,
-        });
-      });
+      bestEffortDetachDaily(helper, browserName, profileName, requestId).catch(() => {});
+      finish(resolve, { ok: false, available: false, reason: "cancelled",
+        error: (reqCtx && reqCtx.reason) || "Cancelled by client", needs_readback: mayHaveChanged,
+        result_unknown: mayHaveChanged, detach_cleanup: { attempted: true, scheduled: true } });
     };
     if (reqCtx && reqCtx.waiters) reqCtx.waiters.add(onCancel);
     const timer = setTimeout(() => {
       if (settled || cancelling || timedOut) return;
       timedOut = true;
       killProcessTree(child);
-      bestEffortDetachDaily(helper, browserName, profileName).then((detach_cleanup) => {
-        finish(resolve, {
-          ok: false,
-          reason: "timeout",
-          error: `Daily browser helper timed out after ${timeoutMs}ms`,
-          needs_readback: hasWrite,
-          detach_cleanup,
-        });
-      });
+      bestEffortDetachDaily(helper, browserName, profileName, requestId).catch(() => {});
+      finish(resolve, { ok: false, available: false, reason: "timeout",
+        error: `Daily browser helper timed out after ${timeoutMs}ms`, needs_readback: mayHaveChanged,
+        result_unknown: mayHaveChanged, detach_cleanup: { attempted: true, scheduled: true } });
     }, timeoutMs);
     child.stdout.setEncoding("utf8");
     child.stdout.on("data", (chunk) => { stdout += chunk; });
@@ -2145,20 +2142,26 @@ function runDailyBrowser(args, reqCtx = null, timeoutMs = 60000) {
     });
     child.stdin.once("error", () => {
       if (!settled && !cancelling && !timedOut) {
-        finish(reject, new BridgeError("Daily browser helper closed its input"));
+        finish(resolve, { ok: false, available: false, reason: "helper_result_unknown",
+          error: "Daily browser helper closed its input", needs_readback: mayHaveChanged,
+          result_unknown: mayHaveChanged, steps: [] });
       }
     });
     child.once("close", (code) => {
       if (settled || cancelling || timedOut) return;
       if (reqCtx && reqCtx.cancelled) return;
       try {
-        finish(resolve, JSON.parse(stdout.trim()));
+        const response = JSON.parse(stdout.trim());
+        if (response && typeof response === "object" && !Array.isArray(response) && typeof response.ok === "boolean") finish(resolve, response);
+        else throw new Error("unsupported helper response");
       } catch {
         const detail = stderr.trim() || `exit=${code}`;
-        finish(reject, new BridgeError(`Daily browser helper returned invalid JSON (${detail})`));
+        finish(resolve, { ok: false, available: false, reason: "helper_result_unknown",
+          error: `Daily browser helper returned invalid JSON (${detail})`, needs_readback: mayHaveChanged,
+          result_unknown: mayHaveChanged, steps: [] });
       }
     });
-    child.stdin.end(JSON.stringify(args));
+    child.stdin.end(JSON.stringify({ ...args, _request_id: requestId, total_timeout_ms: timeoutMs }));
   });
 }
 
@@ -2194,7 +2197,7 @@ function scopeKeyForRequest(request) {
   const name = params.name;
   const args = params.arguments && typeof params.arguments === "object" ? params.arguments : {};
   if (name === "daily_browser_run") {
-    return `daily:${args.browser || "chrome"}:${args.profile || "Default"}`;
+    return `daily:${String(args.browser || "chrome").toLowerCase()}:${String(args.profile || "Default").trim().toLowerCase()}`;
   }
   if (name === "stop_auto_browser") {
     const prof = args.profile === undefined ? "all" : args.profile;

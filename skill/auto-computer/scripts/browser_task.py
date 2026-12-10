@@ -8,6 +8,7 @@ import re
 import subprocess
 import sys
 import time
+import uuid
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -95,7 +96,7 @@ def _validate(args: Any) -> dict[str, Any]:
     return {"browser": browser, "profile": profile, "url": url, "actions": clean_actions, "read_summary": summary, "open_site": open_site}
 
 
-def _command(session: str, *command: str, timeout: int = 15) -> str:
+def _command(session: str, *command: str, timeout: float = 15) -> str:
     if not sessions.CLI.is_file():
         raise FileNotFoundError(f"Playwright CLI not found: {sessions.CLI}")
     node = os.environ.get("AUTO_COMPUTER_NODE") or "node"
@@ -152,21 +153,27 @@ def _task_code(
         "const exactUrl = expected.href; const pages = page.context().pages(); "
         "let matches = pages.filter(p => { try { return new URL(p.url()).href === exactUrl; } catch { return false; } }); "
         "if (matches.length === 0 && task.open_site && page.url() === 'about:blank' && pages.length === 1 && pages[0] === page) { "
-        "try { await page.goto(exactUrl, { waitUntil: 'domcontentloaded', timeout: 10000 }); } "
-        "catch (error) { return { ok: false, available: false, reason: 'open_site_navigation_failed', error: String(error.message || error).slice(0, 300), steps }; } "
+        "const beforeNavigationUrl = page.url(); try { await page.goto(exactUrl, { waitUntil: 'domcontentloaded', timeout: 10000 }); } "
+        "catch (error) { const moved = page.isClosed() || page.url() !== beforeNavigationUrl; return { ok: false, available: false, "
+        "reason: moved ? 'open_site_result_unknown' : 'open_site_navigation_failed', ...(moved ? { needs_readback: true } : {}), "
+        "error: String(error.message || error).slice(0, 300), steps }; } "
         "if (page.isClosed() || new URL(page.url()).href !== exactUrl) return { ok: false, available: false, reason: 'open_site_navigation_unverified', steps }; "
         "matches = [page]; } "
         "if (matches.length !== 1) { const openUrls = Array.from(new Set(pages.map(p => safeOriginPath(p.url())).filter(Boolean))).slice(0, 8); "
         "return { ok: false, available: false, reason: matches.length ? 'ambiguous_target_url' : 'target_tab_unavailable', open_urls: openUrls, steps }; } "
-        "const targetPage = matches[0]; const matchedHref = new URL(targetPage.url()).href; "
+        "const targetPage = matches[0]; const matchedHref = new URL(targetPage.url()).href; let writeAttempted = false; "
         "const samePage = () => !targetPage.isClosed() && (() => { try { return new URL(targetPage.url()).href === exactUrl; } catch { return false; } })(); "
-        "const fail = (reason, needsReadback = false) => ({ ok: false, reason, steps, ...(needsReadback ? { needs_readback: true } : {}) }); "
+        "const fail = (reason, needsReadback = writeAttempted) => ({ ok: false, reason, steps, ...(needsReadback ? { needs_readback: true } : {}) }); "
         "if (!samePage()) return fail('target_tab_url_mismatch'); "
+        "try { await targetPage.waitForLoadState('domcontentloaded', { timeout: 5000 }); "
+        "await targetPage.locator('body').waitFor({ state: 'attached', timeout: 2000 }); } "
+        "catch (error) { return fail(samePage() ? 'target_page_not_ready' : 'page_url_changed'); } "
+        "if (!samePage()) return fail('page_url_changed'); "
         "for (let i = 0; i < task.actions.length; i++) { const action = task.actions[i]; "
         "if (!samePage()) return fail('page_url_changed'); const target = targetPage.locator(action.selector); const options = { timeout: 3000 }; "
-        "try { if (action.op === 'click') await target.click(options); else if (action.op === 'fill') await target.fill(action.value, options); "
-        "else if (action.op === 'select') await target.selectOption(action.value, options); else if (action.op === 'check') await target.check(options); "
-        "else if (action.op === 'uncheck') await target.uncheck(options); "
+        "try { if (action.op === 'click') { writeAttempted = true; await target.click(options); } else if (action.op === 'fill') { writeAttempted = true; await target.fill(action.value, options); } "
+        "else if (action.op === 'select') { writeAttempted = true; await target.selectOption(action.value, options); } else if (action.op === 'check') { writeAttempted = true; await target.check(options); } "
+        "else if (action.op === 'uncheck') { writeAttempted = true; await target.uncheck(options); } "
         "else if (action.op === 'wait_for') { const dl = Date.now() + (action.timeout_ms || 3000); const minC = action.min_count || 1; let cnt = 0; "
         "while (true) { if (!samePage()) return fail('page_url_changed'); cnt = await target.count(); if (cnt >= minC) break; "
         "if (Date.now() >= dl) throw new Error('wait_for timed out (found ' + cnt + ')'); await targetPage.waitForTimeout(30); } "
@@ -193,7 +200,7 @@ def _task_code(
         "return (el.innerText || el.textContent || '').trim().slice(0, 2000); }, undefined, options); "
         "if (!samePage()) return fail('page_url_changed'); steps.push({ op: action.op, text: String(text).slice(0, 2000) }); continue; } "
         "steps.push({ op: action.op, ok: true }); "
-        "} catch (error) { steps.push({ op: action.op, ok: false, error: String(error.message || error).slice(0, 300) }); return fail('action_failed', action.op !== 'read' && action.op !== 'read_list' && action.op !== 'wait_for'); } "
+        "} catch (error) { steps.push({ op: action.op, ok: false, attempted: writeAttempted && ['click','fill','select','check','uncheck'].includes(action.op), error: String(error.message || error).slice(0, 300) }); return fail('action_failed', writeAttempted); } "
         "if (!samePage() && i + 1 < task.actions.length) return fail('page_url_changed'); } "
         "const result = { ok: true, available: true, verified_url: matchedHref, page_changed: !samePage(), "
         "target_tab_verified: true, active_tab_verified: targetPage === page, steps }; "
@@ -220,15 +227,49 @@ def _foreground_handoff(browser: str, profile: str, url: str, reason: str, *, op
         "intent": "open_site" if open_site else "continue_existing_tab",
         "reason": reason,
         "preserve_existing_tabs": True,
+        "preserve_original_tab_and_draft": True,
         "navigate_existing_blank_only": open_site,
+        "action_started": False,
+        "safe_to_retry_after_foreground_attach": reason not in {"open_site_result_unknown", "task_result_unknown"},
+        "fallback": {
+            "profile": profile,
+            "same_authenticated_profile": True,
+            "step": "Briefly bring this browser profile to the foreground and attach, then return it to minimized/background use.",
+            "resume_minimized_after_attach": True,
+        },
     }
 
 
 def run_task(raw_args: Any) -> dict[str, Any]:
     args = _validate(raw_args)
+    request_id = raw_args.get("_request_id") if isinstance(raw_args, dict) else None
+    if request_id is None:
+        request_id = uuid.uuid4().hex
+    if not isinstance(request_id, str) or not sessions.SESSION_RE.fullmatch(request_id):
+        raise ValueError("_request_id must be a session-safe request identifier")
+    browser, profile = args["browser"], args["profile"]
+    timeout_ms = raw_args.get("total_timeout_ms", 60000)
+    if isinstance(timeout_ms, bool) or not isinstance(timeout_ms, int) or not 1 <= timeout_ms <= 120000:
+        raise ValueError("total_timeout_ms must be an integer between 1 and 120000")
+    deadline = time.monotonic() + timeout_ms / 1000
+    with sessions._session_scope_lock(browser, profile, timeout_ms) as lock_acquired:
+        if not lock_acquired:
+            return {"ok": False, "available": False, "reason": "profile_session_busy", "profile_verified": False}
+        sessions._write_owner(browser, profile, request_id, sessions._default_session(browser, profile))
+        try:
+            return _run_task_locked(args, request_id, deadline)
+        finally:
+            sessions._clear_owner(browser, profile, request_id)
+
+
+def _run_task_locked(args: dict[str, Any], request_id: str, deadline: float) -> dict[str, Any]:
     browser, profile, url = args["browser"], args["profile"], args["url"]
     managed_session = sessions._default_session(browser, profile)
     started = time.perf_counter()
+    pre_action_timeout = {"ok": False, "available": False, "reason": "timeout",
+                          "action_started": False, "steps": []}
+    if time.monotonic() >= deadline:
+        return pre_action_timeout
     cli_version = _cli_version()
     if cli_version is None or cli_version < MIN_DAILY_CLI:
         return {
@@ -238,6 +279,8 @@ def run_task(raw_args: Any) -> dict[str, Any]:
             "minimum_playwright_cli_version": ".".join(map(str, MIN_DAILY_CLI)),
         }
     status = sessions._status(browser, profile, managed_session)
+    if time.monotonic() >= deadline:
+        return pre_action_timeout
     base = {"browser": browser, "profile": profile, "url": url}
     reusable = bool(status.get("session_reusable"))
     custom = next((item for item in status.get("open_browser_sessions", [])
@@ -269,8 +312,11 @@ def run_task(raw_args: Any) -> dict[str, Any]:
             ),
         }
 
-    code = _task_code(url, args["actions"], args["read_summary"])
-    navigate_code = _task_code(url, [], False, open_site=True) if args["open_site"] else None
+    read_only = all(action["op"] in {"read", "read_list", "wait_for"} for action in args["actions"])
+    open_site_fast = bool(args["open_site"] and read_only)
+    allow_new_blank = bool(args["open_site"] and not reusable and not custom)
+    code = _task_code(url, args["actions"], args["read_summary"], open_site=open_site_fast and allow_new_blank)
+    navigate_code = _task_code(url, [], False, open_site=allow_new_blank) if args["open_site"] and not open_site_fast else None
     if len(subprocess.list2cmdline([str(sessions.CLI), code])) > 30_000:
         raise ValueError("Browser action batch exceeds the Windows command line limit. Use a smaller batch.")
     if navigate_code and len(subprocess.list2cmdline([str(sessions.CLI), navigate_code])) > 30_000:
@@ -282,6 +328,7 @@ def run_task(raw_args: Any) -> dict[str, Any]:
     try:
         if reusable:
             session = managed_session
+            sessions._write_owner(browser, profile, request_id, session, detachable=True)
             attach = {"ok": True, "session_reusable": True}
             attached = True
         elif custom:
@@ -289,6 +336,10 @@ def run_task(raw_args: Any) -> dict[str, Any]:
             attach = {"ok": True, "session_reusable": True, "session_verified": True}
         else:
             session = managed_session
+            # Record the scoped target before attach: the CLI can time out after
+            # attaching but before returning, so cancellation cleanup must know
+            # which managed session it may safely inspect.
+            sessions._write_owner(browser, profile, request_id, session, detachable=True)
             attach = sessions._reconnect(browser, profile, session, strict_foreground=True, status=status)
             attached = bool(attach.get("session_verified"))
         if not attach.get("ok"):
@@ -299,12 +350,21 @@ def run_task(raw_args: Any) -> dict[str, Any]:
                 "blockers": attach.get("blockers", [attach.get("error", "daily browser attach was not verified")]),
                 "profile_verified": bool(attach.get("session_verified")),
                 "active_tab_verified": False,
+                "foreground_handoff_required": _foreground_handoff(
+                    browser, profile, url, "daily_browser_attach_unavailable", open_site=args["open_site"]
+                ),
             }
             return result
 
         try:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                result = pre_action_timeout
+                return result
+            if open_site_fast:
+                phase = "navigation"
             if navigate_code:
-                nav_output = _command(session, "--raw", "run-code", navigate_code, timeout=15)
+                nav_output = _command(session, "--raw", "run-code", navigate_code, timeout=min(15, remaining))
                 nav_result = _run_code_result(nav_output)
                 if not nav_result.get("ok"):
                     result = {
@@ -316,17 +376,27 @@ def run_task(raw_args: Any) -> dict[str, Any]:
                                 browser, profile, url,
                                 nav_result.get("reason", "open_site_navigation_unavailable"), open_site=True,
                             ),
+                        "action_started": False,
                         },
                     }
                     return result
-            phase = "actions"
-            output = _command(session, "--raw", "run-code", code, timeout=40)
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    result = pre_action_timeout
+                    return result
+            if not open_site_fast:
+                phase = "actions"
+            output = _command(session, "--raw", "run-code", code, timeout=min(40, remaining))
             run_result = _run_code_result(output)
         except (OSError, RuntimeError, subprocess.TimeoutExpired):
-            result = {"ok": False, "reason": "open_site_result_unknown" if phase == "navigation" else "task_result_unknown", "needs_readback": True}
+            result = {"ok": False, "available": False,
+                      "reason": "open_site_result_unknown" if phase == "navigation" else "task_result_unknown",
+                      "needs_readback": True, "steps": [], "result_unknown": True}
             if phase == "navigation":
                 result["foreground_handoff_required"] = {
                     **_foreground_handoff(browser, profile, url, "open_site_result_unknown", open_site=True),
+                    "action_started": False,
+                    "safe_to_retry_after_foreground_attach": False,
                     "inspect_before_retry": True,
                 }
             return result
@@ -338,15 +408,15 @@ def run_task(raw_args: Any) -> dict[str, Any]:
             "session_reused": bool(attach.get("session_reusable")),
             "elapsed_ms": round((time.perf_counter() - started) * 1000, 2),
         }
-        if not run_result.get("ok") and run_result.get("reason") == "target_tab_unavailable":
+        if not run_result.get("ok") and run_result.get("reason") in {"target_tab_unavailable", "target_page_not_ready"}:
             result["foreground_handoff_required"] = _foreground_handoff(
-                browser, profile, url, "target_tab_unavailable", open_site=args["open_site"]
+                browser, profile, url, run_result.get("reason", "target_tab_unavailable"), open_site=args["open_site"]
             )
         return result
     finally:
         if attached:
             try:
-                detach_result = sessions._detach(browser, profile, session, close_blank_tabs=False)
+                detach_result = sessions._detach(browser, profile, session, close_blank_tabs=False, owner_request_id=request_id)
                 if result is not None:
                     result["detached"] = bool(detach_result.get("ok"))
                     if not detach_result.get("ok"):

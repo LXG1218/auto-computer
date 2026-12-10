@@ -1,6 +1,8 @@
 import json
 import os
+import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -252,6 +254,114 @@ class BrowserSessionProfileTests(unittest.TestCase):
             {"foreground_hwnd": 200, "target_caption": "全部商品页 - Microsoft Edge"},
         )
         self.assertEqual(("changed", True), (fg_changed, cap_ok))
+
+    def test_foreground_result_allows_other_apps_to_take_focus_but_rejects_browser_focus_theft(self):
+        before = {
+            "foreground_hwnd": 100,
+            "foreground_is_browser": True,
+            "target_caption": "Orders - Microsoft Edge",
+        }
+        app_took_focus = {
+            "foreground_hwnd": 200,
+            "foreground_is_browser": False,
+            "target_caption": "Orders - Microsoft Edge",
+        }
+        self.assertEqual(("preserved", None), session._foreground_result(before, app_took_focus))
+
+        browser_took_focus = {
+            "foreground_hwnd": 200,
+            "foreground_is_browser": True,
+            "target_caption": "Orders - Microsoft Edge",
+        }
+        self.assertEqual(("changed", None), session._foreground_result(
+            {"foreground_hwnd": 100, "foreground_is_browser": False, "target_caption": None},
+            browser_took_focus,
+        ))
+
+        minimized_caption_changed = {
+            "foreground_hwnd": 200,
+            "foreground_is_browser": False,
+            "target_caption": "A changed tab caption - Microsoft Edge",
+        }
+        self.assertEqual(("preserved", None), session._foreground_result(before, minimized_caption_changed))
+
+    def test_strict_reconnect_accepts_app_focus_change_and_rejects_browser_focus_theft(self):
+        browser = "edge"
+        profile = "Default"
+        name = session._default_session(browser, profile)
+        status = {"session_reusable": False, "can_reconnect_in_background": True}
+        open_data = {"browsers": [{
+            "name": name, "browserType": "msedge", "status": "open",
+            "attached": True, "compatible": True,
+        }]}
+
+        def reconnect(before, after):
+            with (
+                mock.patch.object(session, "_token_source", return_value=("A" * 43, "dpapi_file")),
+                mock.patch.object(session, "_browser_exe", return_value="msedge.exe"),
+                mock.patch.object(session, "_window_snapshot", side_effect=[before, after]),
+                mock.patch.object(session, "_cli_list", return_value=open_data),
+                mock.patch.object(session.subprocess, "run", return_value=mock.Mock(returncode=0, stderr="", stdout="")),
+            ):
+                return session._reconnect(browser, profile, name, strict_foreground=True, status=status)
+
+        browser_before = {"foreground_hwnd": 100, "foreground_is_browser": True, "target_caption": "Orders - Microsoft Edge"}
+        app_after = {"foreground_hwnd": 200, "foreground_is_browser": False, "target_caption": "Orders - Microsoft Edge"}
+        self.assertTrue(reconnect(browser_before, app_after)["ok"])
+
+        app_before = {"foreground_hwnd": 200, "foreground_is_browser": False, "target_caption": None}
+        browser_after = {"foreground_hwnd": 100, "foreground_is_browser": True, "target_caption": "Orders - Microsoft Edge"}
+        result = reconnect(app_before, browser_after)
+        self.assertFalse(result["ok"])
+        self.assertIn("Foreground window changed", result["error"])
+
+    @unittest.skipUnless(os.name == "nt", "cross-process profile mutex uses Windows named mutexes")
+    def test_independent_helpers_serialize_profile_and_stale_cleanup_skips(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            ready_a, release_a, ready_b, entered_b = (root / name for name in ("ready-a", "release-a", "ready-b", "entered-b"))
+            env = {**os.environ, "AUTO_COMPUTER_HOME": temp}
+            scripts_dir = str(Path(session.__file__).parent)
+            prefix = f"import sys; sys.path.insert(0, {scripts_dir!r}); import browser_session as s; from pathlib import Path; import time;"
+            hold_a = prefix + f"\nwith s._session_scope_lock('edge','Profile 2',5000) as ok:\n assert ok; Path({str(ready_a)!r}).write_text('ready')\n while not Path({str(release_a)!r}).exists(): time.sleep(.01)"
+            wait_b = prefix + f"\nPath({str(ready_b)!r}).write_text('waiting')\nwith s._session_scope_lock('edge','Profile 2',250) as ok:\n assert not ok; Path({str(root / 'blocked-b')!r}).write_text('blocked')\nwith s._session_scope_lock('edge','Profile 2',5000) as ok:\n assert ok; Path({str(entered_b)!r}).write_text('entered')"
+            proc_a = subprocess.Popen([sys.executable, "-c", hold_a], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            proc_b = None
+            try:
+                deadline = time.monotonic() + 5
+                while not ready_a.exists() and time.monotonic() < deadline:
+                    time.sleep(.01)
+                self.assertTrue(ready_a.exists(), "first helper did not acquire profile lock")
+                proc_b = subprocess.Popen([sys.executable, "-c", wait_b], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                deadline = time.monotonic() + 5
+                while not ready_b.exists() and time.monotonic() < deadline:
+                    time.sleep(.01)
+                blocked_b = root / "blocked-b"
+                deadline = time.monotonic() + 5
+                while not blocked_b.exists() and time.monotonic() < deadline:
+                    time.sleep(.01)
+                self.assertTrue(blocked_b.exists(), "second helper did not block on the profile mutex")
+                self.assertFalse(entered_b.exists(), "second helper entered while first still owned the profile")
+                release_a.write_text("release")
+                self.assertEqual(0, proc_a.wait(timeout=5), proc_a.stderr.read())
+                self.assertEqual(0, proc_b.wait(timeout=5), proc_b.stderr.read())
+                self.assertTrue(entered_b.exists())
+            finally:
+                release_a.touch(exist_ok=True)
+                if proc_a.poll() is None:
+                    proc_a.kill()
+                    proc_a.wait(timeout=5)
+                if proc_b is not None and proc_b.poll() is None:
+                    proc_b.kill()
+                    proc_b.wait(timeout=5)
+
+        with (
+            mock.patch.object(session, "_owner_record", return_value={"request_id": "new-owner", "session": "auto-computer-edge-default", "detachable": True}),
+            mock.patch.object(session, "_cli_list") as list_sessions,
+        ):
+            result = session._detach("edge", "Default", "auto-computer-edge-default", owner_request_id="late-owner")
+        self.assertEqual("session_owner_changed", result["skip_reason"])
+        list_sessions.assert_not_called()
 
 
 if __name__ == "__main__":
