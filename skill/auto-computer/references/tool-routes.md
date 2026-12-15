@@ -27,13 +27,17 @@ $py = if ($env:AUTO_COMPUTER_PYTHON) { $env:AUTO_COMPUTER_PYTHON } else { $runti
 - `open_and_run` / `list_tabs` / `inspect_tab` / `open_tab` / `close_tab` / `run_actions` / `stop_auto_browser`：
   - `profile="auto"`（默认）：匿名临时/隔离任务；
   - `profile="kept"` 是独立持久登录空间（`profiles/<browser>-kept`）。用户明确要求可见的首次登录时才传 `visible:true`。该空间不继承日常账号，核对登录身份后才可处理账号数据。
-  - `open_and_run` 已通过 `read` 或 `read_list` 返回所需数据时默认跳过正文摘要；多页同批读取可传 `urls` / `pages` 复用同一个无头浏览器并在整批结束后统一关闭；后台无头（`visible=false`、`close_after=true`）抓完无残余页面时自动退出浏览器并置 `browser_closed=true`（无需再调 `stop_auto_browser`）；任何 `visible=true` 可见窗永不自动回收。`inspect_tab` 支持 `selector`/`control_type`/`text_contains`/`max_candidates`/`text_limit=0` 定向过滤；`read_list` 支持在 >500 项列表上按 `limit` 切片。
+  - `open_and_run` 用 `read` 或 `read_list` 取数后默认省略摘要。多页传 `urls` / `pages`，串行复用无头浏览器，每页完成就释放本页及可证实归属的弹窗。没有其他页面时自动退出并返回 `browser_closed=true`。后台默认 `close_after=true`。明确需要留页才传 false，用完按 `target_id` 逐一 `close_tab`。禁止按标题或进程批量关窗。`inspect_tab` 可传 `selector`、`control_type`、`text_contains`、`max_candidates`、`text_limit=0` 定向过滤。
 
 ### 2) 日常浏览器
 
+- 需要最小化时新建连接，用户同意后在安装目录运行 `enable-quiet-browser.ps1 -Browser edge` 或 `-Browser chrome`，可选 `-Profile 'Profile 1'`。加载输出的扩展目录，在目标配置内进入网站点“允许本站”。不替用户确认。每浏览器限一个配置。旧 Playwright 通道首次配对用 `pair-browser.cmd`。
+- `transport=native` 优先用 DOM，按需传 `frame` 指向唯一同源 iframe。仅 Playwright 支持 `format="aria"`。站点未授权、连接断开、窗口变化或目标冻结时不强制激活、不绕过授权。遇到 `would_open_window` 可读链接的 href，核实安全和目标后改用后台新页。原页面自行跳转先核实，禁止重复提交。
+- 只读任务用完即回收。需核实写结果时保留会话，再用最新票据回读。最后一次确认该页无需保留才传 `finish_page:true`，不能同时传 `keep_session:true`。用户原页、接手页、草稿与不明结果均保护。独立登录和旧的本机回退建议仍受下述授权边界约束。
+
 - 首选 `daily_browser_run`。例如 `{"browser":"edge","profile":"Default","url":"https://example.com/orders","actions":[{"op":"read","selector":"#order-count"}]}`。工具在获准会话中确认目标 URL 后才操作，并集中处理连接和断开。动作支持 `read`（支持 `as:"text"|"count"|"attribute"`，返回格式与专用浏览器一致）、`wait_for`、`read_list`、`click`、`fill`、`select`、`check`、`uncheck`。有动作时默认跳过额外摘要。
 - 默认使用已配对的日常浏览器配置。打开网址时传 `open_site:true`，允许在同一配置中导航空白页。继续已有对话、表单或草稿时保留默认的精确 URL 匹配。
-- 后台不得用浏览器命令行打开网站、切标签、还原窗口、抢焦点或开启原生调试。没有目标配置的正常窗口时不启动日常浏览器。Edge 新建连接只在该配置唯一普通窗口本就在前台时尝试，已授权且已连接的会话可在后台复用。窗口改变立即核查，不抢回用户焦点。
+- 后台不得用浏览器命令行打开网站、切标签、还原窗口、抢焦点或开启原生调试。没有目标配置的正常窗口时不启动日常浏览器。原 Playwright 通道仅在 Edge 目标配置唯一普通窗口本就在前台时新建连接。已授权且已连接的会话可在后台复用。
 - 后台任务不能借前台补救。公开任务可用同浏览器的 `auto`。用户允许独立登录时，仅默认配置新开站点的简单只读任务可同时传 `open_site:true` 和 `fallback_to_kept:true`。检查返回的 `fallback_used` 与账号。保留原会话、草稿、写操作和续接任务的配置。专用空间已独立授权且核验账号后，可直接使用 `open_and_run(profile="kept")`。
 - **按名称找控件**。先用 `{"op":"inspect","scope":"main","filter":"保存","limit":5}` 查看 DOM 候选，或加 `"format":"aria"` 按可访问性树查看。按需减小 `read.text_limit`。写操作用唯一精确匹配，例如 `[{"op":"fill","label":"订单号","value":"A100"},{"op":"read","role":"textbox","name":"订单号"}]`。控件重名时加 `scope`，不盲点第一个。ARIA 不可用时可单独重读 controls。
 - **同页连续操作**。开始时传 `keep_session:true`。下一次传相同浏览器、配置、URL 和最新 `continuation`，省略 `open_site`。每次续用后票据轮换，空闲 45 秒释放。最后一次省略 `keep_session`。页面、URL 或票据变化时重新只读核验。
@@ -48,6 +52,8 @@ $py = if ($env:AUTO_COMPUTER_PYTHON) { $env:AUTO_COMPUTER_PYTHON } else { $runti
 ```
 
 ## 域 3：Windows 桌面（UIA → MSAA → Win32 → OCR → 借前台）
+
+优先读取指定控件。长文本和表格可用 `read` 的 `key="text"` 或 `"grid"`，检查 `available`、`truncated` 和 `incomplete`。文本上限 4096 字符，表格最多 20 行 × 10 列。重名写入先细化条件，已核实顺序才传从 0 开始的 `index`。控件不可读再识别局部图像，例如 `{"op":"read","automationId":"__fg_ocr__","region":[10,20,480,160],"keywords":["库存"],"limit":5}`。区域为窗口内物理像素 x、y、宽、高，返回坐标仍以原窗口为准。
 
 1. **`windows-uia` MCP（`mcp/desktop_mcp.py`）**：
    - 已知目标窗口和已验证绑定时，直接调用 `run_actions`。示例 `{"hwnd":"0x12345","binding_app":"Example","actions":[{"op":"invoke","binding":"apply"},{"op":"read","binding":"status","key":"name"}]}`。`binding_app` 用窗口所属进程名（省略 `.exe`），`binding` 用已登记的动作名。工具核对 PID 并要求绑定只命中一个控件。出现失败时按返回的步骤结果定向检查，再继续尚未完成的动作。

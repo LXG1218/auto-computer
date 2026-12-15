@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import threading
 import base64
 import ctypes
 import json
@@ -134,6 +135,9 @@ def join_ocr_words(words: Any) -> str:
     return "".join(parts).strip()
 
 
+_OCR_STATE = threading.local()
+
+
 def _run_winrt_recognize(bgra_bytes: bytes, width: int, height: int, language_tag: str) -> tuple[str | None, dict[str, bool], Any]:
     from winrt.windows.globalization import Language
     from winrt.windows.graphics.imaging import BitmapAlphaMode, BitmapPixelFormat, SoftwareBitmap
@@ -149,7 +153,15 @@ def _run_winrt_recognize(bgra_bytes: bytes, width: int, height: int, language_ta
     selected_tag = next((t for t in tags if t.lower() == req or t.lower().startswith(f"{req}-")), None)
     if selected_tag is None:
         return None, avail, None
-    engine = OcrEngine.try_create_from_language(Language(selected_tag))
+    engines = getattr(_OCR_STATE, "engines", None)
+    if engines is None:
+        engines = {}
+        _OCR_STATE.engines = engines
+    engine = engines.get(selected_tag.lower())
+    if engine is None:
+        engine = OcrEngine.try_create_from_language(Language(selected_tag))
+        if engine is not None:
+            engines[selected_tag.lower()] = engine
     if engine is None:
         return None, avail, None
 

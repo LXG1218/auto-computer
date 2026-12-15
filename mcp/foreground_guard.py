@@ -19,13 +19,11 @@ from typing import Any
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 try:
-    from .pointer_particles import ParticleTrail
     from .pointer_visual import CLICK_EFFECT_SECONDS, pointer_json_state, pointer_metrics, render_pointer_bgra
 except ImportError:
     import sys
     if str(Path(__file__).resolve().parent) not in sys.path:
         sys.path.insert(0, str(Path(__file__).resolve().parent))
-    from pointer_particles import ParticleTrail
     from pointer_visual import CLICK_EFFECT_SECONDS, pointer_json_state, pointer_metrics, render_pointer_bgra
 
 BANNER_TEXT = "Auto Computer 正在借用前台 · 按 Esc 立即急停"
@@ -145,6 +143,16 @@ def _parent_alive(kernel32: Any, pid: int | None) -> bool:
         return int(code.value) == 259  # STILL_ACTIVE
     finally:
         kernel32.CloseHandle(handle)
+
+
+def _pointer_cursor_height_for_dpi(dpi: int) -> int:
+    """Return a physical cursor reference height for a Windows DPI value."""
+    return max(8, round(32 * max(48, int(dpi)) / 96))
+
+
+def _pointer_layer_origin(tip: tuple[int, int], hotspot: tuple[int, int]) -> tuple[int, int]:
+    """Place a pointer layer so its hotspot coincides with the physical tip."""
+    return tip[0] - hotspot[0], tip[1] - hotspot[1]
 
 
 def _aurora_rgb_from_phase(phase: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -535,24 +543,6 @@ def _enum_monitors(user32: Any) -> list[tuple[int, int, int, int]]:
     return monitors
 
 
-def _present_pointer_trail(
-    trail: Any,
-    tip: tuple[int, int] | None,
-    now: float,
-    put_layer: Any,
-    drop_layer: Any,
-) -> bool:
-    """Advance the world-coordinate trail and present its independently cropped layer."""
-    trail.advance(tip, now)
-    rendered = trail.render(tip, now) if tip is not None else None
-    if rendered is None:
-        drop_layer("trail")
-        return False
-    frame, origin = rendered
-    put_layer("trail", origin, frame, hotspot=(0, 0))
-    return True
-
-
 def run_guard(
     abort_file: Path | None,
     parent_pid: int | None = None,
@@ -606,12 +596,6 @@ def run_guard(
 
     user32.GetSystemMetrics.argtypes = [ctypes.c_int]
     user32.GetSystemMetrics.restype = ctypes.c_int
-    class _CURSORINFO(ctypes.Structure):
-        _fields_ = [("cbSize", wintypes.DWORD), ("flags", wintypes.DWORD),
-                    ("hCursor", wintypes.HANDLE), ("ptScreenPos", wintypes.POINT)]
-
-    user32.GetCursorInfo.argtypes = [ctypes.POINTER(_CURSORINFO)]
-    user32.GetCursorInfo.restype = wintypes.BOOL
     user32.GetCursorPos.argtypes = [ctypes.POINTER(wintypes.POINT)]
     user32.GetCursorPos.restype = wintypes.BOOL
     user32.GetAsyncKeyState.argtypes = [ctypes.c_int]
@@ -793,19 +777,14 @@ def run_guard(
             if native_cursor_process.stdout:
                 native_cursor_process.stdout.close()
 
-        cursor_h = 32  # fixed physical reference size; independent of user DPI scaling
-        preview_hides_native_cursor = (
-            False if preview_pointer else os.environ.get("AUTO_COMPUTER_PREVIEW_HIDES_CURSOR") == "1"
-        )
-        cursor_info = _CURSORINFO()
-        cursor_info.cbSize = ctypes.sizeof(cursor_info)
-
-        def _native_cursor_overlaps(pos: tuple[int, int]) -> bool:
-            if preview_hides_native_cursor or not user32.GetCursorInfo(ctypes.byref(cursor_info)):
-                return False
-            point = cursor_info.ptScreenPos
-            return bool(cursor_info.flags & 1) and abs(point.x - pos[0]) <= 8 and abs(point.y - pos[1]) <= 8
-
+        get_dpi_for_system = getattr(user32, "GetDpiForSystem", None)
+        if get_dpi_for_system is not None:
+            get_dpi_for_system.argtypes = []
+            get_dpi_for_system.restype = wintypes.UINT
+            system_dpi = int(get_dpi_for_system()) or 96
+        else:
+            system_dpi = 96
+        cursor_h = _pointer_cursor_height_for_dpi(system_dpi)
         def _clamp_pointer(pos: tuple[int, int]) -> tuple[int, int]:
             best = None
             best_distance = None
@@ -836,7 +815,7 @@ def run_guard(
         ) -> None:
             hotspot = hotspot or (pointer_metrics(cursor_h)["pad"], pointer_metrics(cursor_h)["pad"])
             height, width = frame.shape[:2]
-            x, y = pos[0] - hotspot[0], pos[1] - hotspot[1]
+            x, y = _pointer_layer_origin(pos, hotspot)
             entry = pointer_layers.get(key)
             if entry is None:
                 hw = _make_win(cls_pointer, x, y, width, height)
@@ -864,14 +843,17 @@ def run_guard(
                 user32.SetWindowPos(hw, _HWND_TOPMOST, x, y, width, height, _SWP_NOACTIVATE | _SWP_SHOWWINDOW)
             surf.array[...] = frame
             surf.commit()
+            # A newly created click disk is topmost. Place it directly behind
+            # the white arrow to keep the pointer colors intact.
+            if key.startswith("click:") and "active" in pointer_layers:
+                user32.SetWindowPos(hw, pointer_layers["active"][0], 0, 0, 0, 0,
+                                    _SWP_NOMOVE | _SWP_NOSIZE | _SWP_NOACTIVATE)
             pointer_layers[key] = (hw, surf, pos)
 
         abort_state = {"triggered": False, "at": 0.0}
         pointer_state: dict[str, Any] = {"active": None, "click": None, "click_id": 0, "finished": False, "human": None}
         pointer_stat: tuple[int, int] | None = None
         active_pos: tuple[int, int] | None = None
-        active_show_body = True
-        pointer_trail = ParticleTrail(cursor_h)
         click_id = 0
         legacy_click: tuple[tuple[int, int], float] | None = None
         click_marks: dict[int, tuple[tuple[int, int], float]] = {}
@@ -967,22 +949,9 @@ def run_guard(
                         active_dirty = True
                     if active_pos is None:
                         _drop_pointer_layer("active")
-                    else:
-                        # The live cursor is the sole pointer owner during preview. On the normal
-                        # automation path, suppress the overlay body only when it overlaps Windows.
-                        show_body = not preview_pointer and not _native_cursor_overlaps(active_pos)
-                        active_dirty = active_dirty or show_body != active_show_body
-                        active_show_body = show_body
-                        if active_dirty:
-                            if show_body:
-                                frame, hotspot = render_pointer_bgra(cursor_h)
-                                _put_pointer_layer("active", active_pos, frame, hotspot)
-                            else:
-                                _drop_pointer_layer("active")
-
-                    trail_visible = _present_pointer_trail(
-                        pointer_trail, active_pos, now, _put_pointer_layer, _drop_pointer_layer
-                    )
+                    elif active_dirty and not aurora_cursor:
+                        frame, hotspot = render_pointer_bgra(cursor_h)
+                        _put_pointer_layer("active", active_pos, frame, hotspot)
 
                     normalized_events = pointer_state.get("click_events", [])
                     if normalized_events:
@@ -1011,7 +980,7 @@ def run_guard(
                             del click_marks[event_id]
                             continue
                         frame, _hotspot = render_pointer_bgra(cursor_h, show_cursor=False, click_elapsed=age)
-                        _put_pointer_layer(key, pos, frame)
+                        _put_pointer_layer(key, pos, frame, hotspot=_hotspot)
                     if legacy_click is not None:
                         pos, event_at = legacy_click
                         age = now - event_at
@@ -1020,7 +989,7 @@ def run_guard(
                             legacy_click = None
                         else:
                             frame, _hotspot = render_pointer_bgra(cursor_h, show_cursor=False, click_elapsed=age)
-                            _put_pointer_layer("click:legacy", pos, frame)
+                            _put_pointer_layer("click:legacy", pos, frame, hotspot=_hotspot)
 
                     if pointer_state["finished"] and not finished_visuals_hidden:
                         finished_visuals_hidden = True
@@ -1031,7 +1000,7 @@ def run_guard(
                             if hw not in pointer_hwnds:
                                 user32.ShowWindow(hw, 0)  # hide aura/banner while click marks finish locally
 
-                    if pointer_state["finished"] and not click_marks and legacy_click is None and not trail_visible:
+                    if pointer_state["finished"] and not click_marks and legacy_click is None:
                         break
 
                 aborted = abort_state["triggered"]

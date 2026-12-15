@@ -123,7 +123,11 @@ class SetupAndUpgradeTests(unittest.TestCase):
             self.assertTrue((home_dir / "mcp" / "foreground_guard.py").is_file())
             self.assertTrue((home_dir / "mcp" / "foreground_input.py").is_file())
             self.assertTrue((home_dir / "mcp" / "pointer_visual.py").is_file())
-            self.assertTrue((home_dir / "mcp" / "pointer_particles.py").is_file())
+            self.assertFalse((home_dir / "mcp" / "pointer_particles.py").exists())
+            self.assertTrue((home_dir / "mcp" / "task_page_lifecycle.cjs").is_file())
+            self.assertTrue((home_dir / "mcp" / "pointer-plane.png").is_file())
+            self.assertTrue((home_dir / "enable-quiet-browser.ps1").is_file())
+            self.assertTrue((home_dir / "skills/auto-computer/scripts/quiet-browser/manifest.json").is_file())
             self.assertTrue((home_dir / "mcp" / "native_cursor_preview.py").is_file())
             self.assertTrue((home_dir / "skills" / "auto-computer" / "SKILL.md").is_file())
             for server_name, expected_tool in (("edge-devtools", "daily_browser_run"), ("windows-uia", "run_actions")):

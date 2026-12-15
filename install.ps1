@@ -249,7 +249,7 @@ $preflightScript = Join-Path $skillSrc 'scripts\setup_auth.py'
 Write-Host '[4/5] Prechecking the selected Python environment before replacing installed files...'
 Invoke-Python @($venvPy) @('-X','utf8',$preflightScript,'--check')
 
-$mcpFiles = @('desktop_mcp.py', 'edge_mcp.cjs', 'foreground_guard.py', 'foreground_input.py', 'pointer_visual.py', 'pointer_particles.py', 'native_cursor_preview.py')
+$mcpFiles = @('desktop_mcp.py', 'edge_mcp.cjs', 'task_page_lifecycle.cjs', 'foreground_guard.py', 'foreground_input.py', 'pointer_visual.py', 'pointer-plane.png', 'native_cursor_preview.py')
 foreach ($name in $mcpFiles) {
     $dst = Join-Path $mcpDir $name
     Save-ExistingFile $dst $backupRoot (Join-Path 'mcp' $name)
@@ -257,7 +257,7 @@ foreach ($name in $mcpFiles) {
 }
 Copy-TreePreservingExtras $skillSrc $skillDir (Join-Path $backupRoot 'runtime-skill')
 $runtimeState = [ordered]@{
-    version = '1.7.0'
+    version = '1.8.0'
     home = $HomeDir
     python = $venvPy
     tools = $toolsDir
@@ -267,6 +267,7 @@ $runtimeState = [ordered]@{
     skill = $skillDir
     setup_auth = (Join-Path $HomeDir 'setup-auth.ps1')
     pair_browser = (Join-Path $HomeDir 'pair-browser.cmd')
+    quiet_browser = (Join-Path $HomeDir 'enable-quiet-browser.ps1')
 }
 $buildFiles = @($mcpFiles | ForEach-Object { Get-Item -LiteralPath (Join-Path $mcpDir $_) })
 $buildFiles += @(Get-ChildItem -LiteralPath $skillSrc -Recurse -File | Where-Object { $_.FullName -notmatch '(^|\\)__pycache__(\\|$)' -and $_.Extension -ne '.pyc' } | Sort-Object FullName)
@@ -281,7 +282,7 @@ try {
 } finally {
     $buildHasher.Dispose()
 }
-foreach ($supportFile in @('setup-auth.ps1', 'pair-browser.cmd')) {
+foreach ($supportFile in @('setup-auth.ps1', 'pair-browser.cmd', 'enable-quiet-browser.ps1')) {
     $sourceFile = Join-Path $repoRoot $supportFile
     if (Test-Path -LiteralPath $sourceFile -PathType Leaf) {
         $destinationFile = Join-Path $HomeDir $supportFile

@@ -1,0 +1,11 @@
+{
+  "manifest_version": 3,
+  "name": "Auto Computer · 后台网页",
+  "description": "只在你授权的网站执行本机 Auto Computer 任务，在已有窗口中使用后台标签。",
+  "version": "1.8.0",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA5xU4A2uc5w41DdNaAs3ROpymdKEfta2X7KQThx7mmDxDQDbTdbbgPuAjtHVbkjM8iQj3xB6PNDnWia6S2MEGheE7vHs7U/IE3mN1eO3h6ooION3VfvK/x5FjilgM56iPs41b5FRPygzBq8c+MSj+M7jzV9iJPIl932ROxWq3k+uMv8MduMpdTozvYocLJAc9Wanu4aN8NJUUD8Z45KbhvMWgSEKoIes4aRKFGNwwBGFGoGANcEz3c8pbwZjj9gKNnfZ2lp5GY7Y1rTrCUdivZkZPZP41FdnK9xuib+7uWlwJdpw/MyxATMiPdxD12ufS54Hs38abcF/6rjtlFDmlKQIDAQAB",
+  "permissions": ["activeTab", "scripting", "storage", "nativeMessaging"],
+  "optional_host_permissions": ["http://*/*", "https://*/*"],
+  "background": {"service_worker": "worker.js"},
+  "action": {"default_title": "Auto Computer 后台授权", "default_popup": "permission.html"}
+}

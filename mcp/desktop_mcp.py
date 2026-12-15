@@ -132,7 +132,7 @@ TOOLS = [
     },
     {
         "name": "run_actions",
-        "description": "Run <=20 UIA/OCR actions on hwnd or process; optional binding_app.",
+        "description": "Up to 20 actions per hwnd/process. UIA read key text/grid. __fg_ocr__ region/keywords/limit.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -177,7 +177,7 @@ TOOLS = [
     },
     {
         "name": "window_lifecycle",
-        "description": "Restore an explicitly identified HWND without activation and optionally return it to its original minimized state.",
+        "description": "Restore HWND without activation, finish to re-minimize.",
         "inputSchema": {"type": "object", "properties": {
             "action": {"type": "string", "enum": ["restore", "finish"]},
             "hwnd": {"type": ["string", "integer"]}, "pid": {"type": "integer"},
@@ -413,8 +413,23 @@ def _validate_actions(raw: Any) -> list[dict[str, Any]]:
             raise BridgeError(f"actions[{i}] requires an explicit UIA selector")
         if op == "assert" and action.get("field", "name") in {"value", "text"}:
             raise BridgeError("assert on value/text is disabled because the underlying UIA script cannot identify password controls")
+        if op == "read" and "key" in action and action["key"] not in {"name", "automationId", "controlType", "className", "isEnabled", "isOffscreen", "bounds", "patterns", "toggleState", "isSelected", "text", "grid"}:
+            raise BridgeError(f"actions[{i}] read key is not supported")
         if op == "set_value" and not isinstance(action.get("value"), str):
             raise BridgeError(f"actions[{i}] set_value requires a string value")
+        if action.get("automationId") == "__fg_ocr__" and op == "read":
+            if "region" in action:
+                region = action["region"]
+                if not isinstance(region, (list, tuple)) or len(region) != 4 or any(isinstance(v, bool) or not isinstance(v, int) for v in region):
+                    raise BridgeError(f"actions[{i}] __fg_ocr__ region must be four integers")
+                x, y, width, height = region
+                if x < 0 or y < 0 or width <= 0 or height <= 0:
+                    raise BridgeError(f"actions[{i}] __fg_ocr__ region must have nonnegative origin and positive size")
+                action["region"] = list(region)
+            if "keywords" in action and (not isinstance(action["keywords"], list) or len(action["keywords"]) > 32 or any(not isinstance(v, str) or not v.strip() for v in action["keywords"])):
+                raise BridgeError(f"actions[{i}] __fg_ocr__ keywords must be up to 32 nonempty strings")
+            if "limit" in action:
+                _int_arg(action, "limit", 100, 1, 500)
         if op == "toggle" and action.get("state") is not None and str(action["state"]).lower() not in {"on", "off", "true", "false", "1", "0", "checked", "unchecked"}:
             raise BridgeError(f"actions[{i}] toggle state must be on or off")
         if op == "assert" and action.get("field", "name") not in {"name", "toggleState", "isSelected", "automationId", "controlType", "className", "isEnabled", "isOffscreen"}:
@@ -423,7 +438,8 @@ def _validate_actions(raw: Any) -> list[dict[str, Any]]:
             _int_arg(action, "index", 0, 0, 100)
         if "submit" in action and not isinstance(action["submit"], bool):
             raise BridgeError(f"actions[{i}] submit must be a boolean")
-        unknown_selector_keys = set(action) - selectors - {"op", "action", "value", "state", "key", "field", "equals", "contains", "ms", "timeout_ms", "submit"}
+        extra = {"region", "keywords", "limit"} if op == "read" and action.get("automationId") == "__fg_ocr__" else set()
+        unknown_selector_keys = set(action) - selectors - {"op", "action", "value", "state", "key", "field", "equals", "contains", "ms", "timeout_ms", "submit"} - extra
         if unknown_selector_keys:
             raise BridgeError(f"actions[{i}] has unsupported fields: {', '.join(sorted(unknown_selector_keys))}")
         clean.append(action)
@@ -1920,7 +1936,7 @@ def _handle(req: dict[str, Any]) -> dict[str, Any] | None:
     if method == "initialize":
         params = req.get("params") if isinstance(req.get("params"), dict) else {}
         version = params.get("protocolVersion", "2024-11-05")
-        return {"jsonrpc": "2.0", "id": ident, "result": {"protocolVersion": version, "capabilities": {"tools": {"listChanged": False}}, "serverInfo": {"name": "antigravity-desktop-bridge", "version": "1.7.0"}}}
+        return {"jsonrpc": "2.0", "id": ident, "result": {"protocolVersion": version, "capabilities": {"tools": {"listChanged": False}}, "serverInfo": {"name": "antigravity-desktop-bridge", "version": "1.8.0"}}}
     if method == "ping":
         return {"jsonrpc": "2.0", "id": ident, "result": {}}
     if method == "tools/list":

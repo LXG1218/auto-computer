@@ -61,6 +61,13 @@ def _validate(args: Any) -> dict[str, Any]:
         if not isinstance(action, dict) or op not in ACTION_OPS:
             raise ValueError(f"actions[{index}].op must be one of {', '.join(sorted(ACTION_OPS))}")
         item: dict[str, Any] = {"op": op}
+        if "frame" in action:
+            frame = action["frame"]
+            if not isinstance(frame, str) or not frame.strip() or len(frame) > MAX_SELECTOR or any(ch in frame for ch in "\0\r\n"):
+                raise ValueError(f"actions[{index}].frame must identify one iframe")
+            if "remember_as" in action or "binding" in action:
+                raise ValueError("Frame locators cannot use a top-level binding")
+            item["frame"] = frame
         if op == "inspect":
             raw_sel = action.get("selector", action.get("scope"))
             if raw_sel is not None:
@@ -137,6 +144,8 @@ def _validate(args: Any) -> dict[str, Any]:
     open_site = args.get("open_site", False)
     if not isinstance(open_site, bool):
         raise ValueError("open_site must be a boolean")
+    if not isinstance(args.get("finish_page", False), bool) or args.get("finish_page") and args.get("keep_session"):
+        raise ValueError("finish_page must be boolean and cannot be combined with keep_session")
     return {"browser": browser, "profile": profile, "url": url, "actions": clean_actions, "read_summary": summary, "open_site": open_site}
 
 
@@ -235,7 +244,14 @@ def _task_code(
         "catch (error) { return fail(samePage() ? 'target_page_not_ready' : 'page_url_changed'); } "
         "if (!samePage()) return fail('page_url_changed'); "
         "for (let i = 0; i < task.actions.length; i++) { const action = task.actions[i]; "
-        "if (!samePage()) return fail('page_url_changed'); const root = (action.scope || (action.op === 'inspect' ? action.selector : null)) ? targetPage.locator(action.scope || action.selector) : targetPage; "
+        "if (!samePage()) return fail('page_url_changed'); let surface = targetPage; "
+        "if (action.frame) { try { const iframe = targetPage.locator(action.frame); const n = await iframe.count(); "
+        "if (n !== 1) return fail(n ? 'ambiguous_frame' : 'frame_unavailable'); "
+        "const handle = await iframe.elementHandle({timeout:2000}); const frame = await handle?.contentFrame(); "
+        "if (!frame || new URL(frame.url()).origin !== expected.origin) return fail('frame_origin_unverified'); "
+        "surface = frame; if (!samePage()) return fail('page_url_changed'); "
+        "} catch { return fail('frame_unavailable'); } } "
+        "const root = (action.scope || (action.op === 'inspect' ? action.selector : null)) ? surface.locator(action.scope || action.selector) : surface; "
         "if (action.op === 'inspect') { try { if (action.scope || action.selector) { const scopeCount = await root.count(); if (scopeCount !== 1) return fail(scopeCount ? 'ambiguous_scope' : 'scope_unavailable'); } "
         "if (action.format === 'aria') { const unavailable = reason => ({...fail(reason),hint:'Use inspect format controls'}); "
         "if (typeof root.ariaSnapshotJSON !== 'function') return unavailable('aria_snapshot_unavailable'); "
@@ -255,13 +271,18 @@ def _task_code(
         "return {items:out.slice(0,cfg.limit), total:out.length}; }, {filter:action.filter || '',limit:action.limit || 20}); "
         "if (!samePage()) return fail('page_url_changed'); steps.push({op:action.op, items:nodes.items, count:nodes.items.length, truncated:nodes.total>nodes.items.length}); continue; } catch(error) { steps.push({op:action.op,ok:false,error:String(error.message || error).slice(0,300)}); return fail('action_failed',writeAttempted); } } "
         "try { if (action.scope) { const n = await root.count(); if (n !== 1) return fail(n ? 'ambiguous_scope' : 'scope_unavailable'); if (!samePage()) return fail('page_url_changed'); } "
-        "const target = action.selector ? (action.scope ? root.locator(action.selector) : targetPage.locator(action.selector)) : action.role ? root.getByRole(action.role, {name:action.name, exact:action.exact !== false}) : root.getByLabel(action.label, {exact:action.exact !== false}); const options = { timeout: 3000 }; "
-        "if (action.op === 'click') { writeAttempted = true; await target.click(options); } else if (action.op === 'fill') { writeAttempted = true; await target.fill(action.value, options); } "
+        "const target = action.selector ? (action.scope || action.frame ? root.locator(action.selector) : targetPage.locator(action.selector)) : action.role ? root.getByRole(action.role, {name:action.name, exact:action.exact !== false}) : root.getByLabel(action.label, {exact:action.exact !== false}); const options = { timeout: 3000 }; "
+        "if (action.op === 'click') { const popup = await target.evaluate(el=>{"
+        "const link=el.closest('a[href],area[href]'); const dest=link?.target || el.formTarget || el.form?.target || "
+        "((link || el.form) && el.ownerDocument.querySelector('base[target]')?.target); "
+        "return !!((dest && dest.toLowerCase()!=='_self') || el.type==='file'); }, null,options); "
+        "if (popup === true) return fail('would_open_window'); if (!samePage()) return fail('page_url_changed'); "
+        "writeAttempted = true; await target.click(options); } else if (action.op === 'fill') { writeAttempted = true; await target.fill(action.value, options); } "
         "else if (action.op === 'select') { writeAttempted = true; await target.selectOption(action.value, options); } else if (action.op === 'check') { writeAttempted = true; await target.check(options); } "
         "else if (action.op === 'uncheck') { writeAttempted = true; await target.uncheck(options); } "
-        "else if (action.op === 'wait_for') { const dl = Date.now() + (action.timeout_ms || 3000); const minC = action.min_count || 1; let cnt = 0; "
-        "while (true) { if (!samePage()) return fail('page_url_changed'); cnt = await target.count(); if (cnt >= minC) break; "
-        "if (Date.now() >= dl) throw new Error('wait_for timed out (found ' + cnt + ')'); await targetPage.waitForTimeout(30); } "
+        "else if (action.op === 'wait_for') { const minC = action.min_count || 1; "
+        "await target.nth(minC-1).waitFor({state:'attached',timeout:action.timeout_ms || 3000}); "
+        "if (!samePage()) return fail('page_url_changed'); const cnt = await target.count(); if (cnt < minC) return fail('target_changed'); "
         "steps.push({ op: action.op, count: cnt }); continue; } "
         "else if (action.op === 'read_list') { const list = await target.evaluateAll((els, cfg) => ({total:els.length,items:els.slice(0, cfg.limit).map(el => { "
         "if (el instanceof HTMLInputElement && el.type.toLowerCase() === 'password') return { text: '[password value hidden]' }; "
@@ -315,6 +336,7 @@ def run_task(raw_args: Any) -> dict[str, Any]:
     else:
         args = _validate(raw_args)
     args["keep_session"] = raw_args.get("keep_session", False)
+    args["finish_page"] = raw_args.get("finish_page", False)
     if not isinstance(args["keep_session"], bool):
         raise ValueError("keep_session must be a boolean")
     for key, size in (("continuation", 32), ("delta_base", 16)):
@@ -338,6 +360,26 @@ def run_task(raw_args: Any) -> dict[str, Any]:
         if not lock_acquired:
             return {"ok": False, "available": False, "reason": "profile_session_busy", "profile_verified": False}
         lease, reason = continuation.resume(args)
+        # An extension ticket has no Playwright owner. Only the same installation
+        # may resume it, never a different profile or a new Playwright page.
+        if not lease and reason in (None, "continuation_expired") and (
+                sessions.get_auto_computer_home() / "secrets" / f"quiet-{browser}.dpapi").is_file():
+            import quiet_bridge
+            with sessions._window_events() as observed:
+                before = sessions._window_snapshot(sessions._browser_exe(browser))
+                native = quiet_bridge.try_task(args, deadline)
+                if native is not None:
+                    after = sessions._window_snapshot(sessions._browser_exe(browser))
+                    state = "changed" if observed(before, after) else sessions._background_window_status(before, after)
+                    native.update(background_window_status=state, elapsed_ms=round((time.monotonic()-started)*1000, 2))
+                    if use_bindings and native.get("ok") and state == "preserved":
+                        try:
+                            saved = browser_bindings.save_verified(raw_args, native)
+                            if saved:
+                                native["saved_bindings"] = saved
+                        except (OSError, ValueError):
+                            native["binding_save_failed"] = True
+                    return native
         if reason:
             return {"ok": False, "reason": reason, "action_started": False, "steps": []}
         args["_lease"] = lease
@@ -429,6 +471,16 @@ def _run_task_locked(args: dict[str, Any], request_id: str, deadline: float, eve
     code = _task_code(url, args["actions"], args["read_summary"], open_site=open_site_fast and allow_new_blank,
                       page_key=args.get("_page_key") if not custom or reusable else None, resume_page=bool(lease))
     navigate_code = _task_code(url, [], False, open_site=allow_new_blank) if args["open_site"] and not open_site_fast else None
+    if (not reusable and not custom) or (lease and lease.get("owned_page")):
+        import browser_pages
+        chain = args.get("_page_key", request_id)
+        start = None if lease else int(time.time()*1000)
+        if navigate_code:
+            navigate_code = browser_pages.wrap(navigate_code, chain=chain, start_ms=start,
+                                               keep=False, finish=False, write=False, navigation=True)
+        code = browser_pages.wrap(code, chain=chain, start_ms=None if navigate_code else start,
+                                  keep=args.get("keep_session", False), finish=args.get("finish_page", False),
+                                  write=not read_only)
     if len(subprocess.list2cmdline([str(sessions.CLI), code])) > 30_000:
         raise ValueError("Browser action batch exceeds the Windows command line limit. Use a smaller batch.")
     if navigate_code and len(subprocess.list2cmdline([str(sessions.CLI), navigate_code])) > 30_000:
@@ -566,6 +618,7 @@ def _run_task_locked(args: dict[str, Any], request_id: str, deadline: float, eve
             "session_reused": bool(attach.get("session_reusable")),
             "background_window_status": combined_window_status(),
         }
+        args["_owned_page"] = bool(result.pop("owned_page", False))
         return result
     finally:
         if result and result.get("ok") and result.get("target_tab_verified") and not result.get("page_changed"):

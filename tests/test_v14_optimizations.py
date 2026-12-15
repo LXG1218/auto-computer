@@ -465,7 +465,7 @@ const vm = require("node:vm");
 const source = fs.readFileSync(process.argv[1], "utf8") + "\nglobalThis.__hooks={getCdp,pool,pendingPool,pendingPoolVisibility};";
 const input = { on() { return this; } };
 const context = {
-  require(name) { return name === "node:readline" ? { createInterface: () => input } : require(name); },
+  require(name) { return name === "node:readline" ? { createInterface: () => input } : require("node:module").createRequire(process.argv[1])(name); },
   process: { env: {}, platform: "win32", pid: 17, stdin: {}, stdout: { write() {} }, on() {} },
   console, Buffer, URL, setTimeout, clearTimeout, setInterval, clearInterval, performance,
 };

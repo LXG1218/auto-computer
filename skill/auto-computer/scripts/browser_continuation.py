@@ -49,6 +49,15 @@ def _release(browser: str, profile: str, record: dict[str, Any]) -> bool:
     if not isinstance(owner, str) or not sessions.SESSION_RE.fullmatch(owner):
         return False
     try:
+        lease = record.get("lease") or {}
+        if lease.get("owned_page") and _valid(lease):
+            import browser_pages
+            from browser_task import _command
+            try:
+                _command(sessions._default_session(browser, profile), "--raw", "run-code",
+                         browser_pages.release_code(lease["chain"]), timeout=4)
+            except (OSError, RuntimeError, subprocess.SubprocessError):
+                pass  # Never close by URL or substitute a different target.
         result = sessions._detach(browser, profile, sessions._default_session(browser, profile),
                                   owner_request_id=owner)
     except (OSError, RuntimeError, subprocess.SubprocessError):
@@ -111,6 +120,7 @@ def retain(args: dict[str, Any], request_id: str, baseline: dict[str, Any] | Non
         "target": _digest(args["url"]), "view": view,
         "windows": (baseline or {}).get("browser_windows", []),
         "browser_foreground": (baseline or {}).get("foreground_is_browser", False),
+        "owned_page": bool(args.get("_owned_page")),
     }
     sessions._write_owner(browser, profile, request_id, sessions._default_session(browser, profile),
                           detachable=True, lease=lease)

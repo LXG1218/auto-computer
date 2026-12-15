@@ -126,6 +126,8 @@ def prepare(raw_args: dict[str, Any]) -> dict[str, Any]:
         if not isinstance(action, dict):
             raise ValueError(f"actions[{index}] must be an object")
         item = dict(action)
+        if "frame" in item and ("binding" in item or "remember_as" in item):
+            raise ValueError("Frame locators cannot use a top-level binding")
         alias_value = item.pop("binding", None)
         item.pop("remember_as", None)
         if alias_value is not None:

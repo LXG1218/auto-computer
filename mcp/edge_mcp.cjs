@@ -9,6 +9,7 @@ const path = require("node:path");
 const crypto = require("node:crypto");
 const readline = require("node:readline");
 const { spawn } = require("node:child_process");
+const { createTaskPageTracker } = require("./task_page_lifecycle.cjs");
 
 const MAX_TABS = 100;
 const MAX_CANDIDATES = 30;
@@ -25,7 +26,7 @@ const DEFAULT_PROFILE_ROOT = process.env.AUTO_COMPUTER_PROFILE_ROOT || path.join
 const TOOLS = [
   {
     name: "daily_browser_run",
-    description: "Background only. Actions use selector, role/name or label + optional scope. inspect format=aria, view_id→delta_base. Read locators: remember_as→binding.",
+    description: "Background DOM. selector, role/name or label, scope, same-origin frame. inspect aria, view_id→delta_base. Read remember_as→binding.",
     inputSchema: {
       type: "object",
       properties: {
@@ -33,12 +34,13 @@ const TOOLS = [
         profile: { type: "string" },
         url: { type: "string" },
         open_site: { type: "boolean" },
+        finish_page: { type: "boolean", description: "Close verified task page." },
         actions: { type: "array", items: { type: "object" } },
         read_summary: { type: "boolean" },
         fallback_to_kept: { type: "boolean" },
-        keep_session: { type: "boolean", description: "Keep a successful managed session for 45 seconds of idle time." },
-        continuation: { type: "string", description: "Single-use resume handle for the same URL, browser, and profile." },
-        delta_base: { type: "string", description: "Previous inspect view_id for a delta read." },
+        keep_session: { type: "boolean", description: "Idle expiry 45 seconds." },
+        continuation: { type: "string", description: "Single-use, same URL/browser/profile." },
+        delta_base: { type: "string", description: "Previous inspect view_id." },
         total_timeout_ms: { type: "integer" },
       },
       required: ["url"],
@@ -509,16 +511,21 @@ function touchPoolEntry(key) {
   }
 }
 
-function killProcessTree(proc) {
-  if (!proc) return;
+async function killProcessTree(proc) {
+  if (!proc || proc.exitCode !== null || proc.signalCode) return;
   if (process.platform === "win32" && proc.pid) {
-    try {
-      const killer = spawn("taskkill", ["/PID", String(proc.pid), "/T", "/F"], {
-        stdio: "ignore",
-        windowsHide: true,
-      });
-      killer.unref();
-    } catch {}
+    await new Promise((resolve) => {
+      const timer = setTimeout(resolve, 2500);
+      const done = () => { clearTimeout(timer); resolve(); };
+      try {
+        const killer = spawn("taskkill", ["/PID", String(proc.pid), "/T", "/F"], {
+          stdio: "ignore",
+          windowsHide: true,
+        });
+        killer.once("error", done);
+        killer.once("exit", done);
+      } catch { done(); }
+    });
   }
   try {
     if (proc.exitCode === null && !proc.killed) proc.kill("SIGKILL");
@@ -538,8 +545,8 @@ async function closePoolEntry(key) {
   const waitExit = exited
     ? Promise.resolve()
     : new Promise((resolve) => {
-        proc.once("exit", () => { exited = true; resolve(); });
-        setTimeout(resolve, 1500);
+        const timer = setTimeout(resolve, 1500);
+        proc.once("exit", () => { clearTimeout(timer); exited = true; resolve(); });
       });
   try {
     if (entry.cdp && !entry.cdp.closed) {
@@ -552,20 +559,28 @@ async function closePoolEntry(key) {
     }
   } catch {}
   if (!exited && proc && proc.exitCode === null) {
-    killProcessTree(proc);
-    await new Promise((resolve) => setTimeout(resolve, 120));
+    await killProcessTree(proc);
+    if (!exited && proc.exitCode === null && !proc.signalCode) {
+      await new Promise((resolve) => {
+        const timer = setTimeout(resolve, 2500);
+        proc.once("exit", () => { clearTimeout(timer); exited = true; resolve(); });
+      });
+    }
   }
   if (entry.lockPath) {
     releaseKeptLock(entry.lockPath);
   }
-  if (entry.ephemeralDir && entry.profileDir) {
-    for (let attempt = 0; attempt < 2; attempt++) {
+  if (entry.ephemeralDir && entry.profileDir && entry.profile === "auto" &&
+      path.resolve(entry.profileDir) === path.resolve(profileDirFor("auto", entry.browser)) &&
+      (!proc || proc.exitCode !== null || proc.signalCode)) {
+    for (let attempt = 0; attempt < 8; attempt++) {
       try {
         fs.rmSync(entry.profileDir, { recursive: true, force: true });
-        break;
+        if (!fs.existsSync(entry.profileDir)) break;
       } catch {
-        if (attempt === 0) await new Promise((resolve) => setTimeout(resolve, 120));
+        // Chromium may still be releasing profile files after its process exits.
       }
+      await new Promise((resolve) => setTimeout(resolve, 200));
     }
   }
   return true;
@@ -605,7 +620,9 @@ async function spawnPipeBrowser(profile, browser, visible, deadlineMs) {
 
   try {
     const bootTimeout = deadlineMs ? Math.min(8000, remainingBudget(deadlineMs, "browser startup")) : 8000;
-    await cdp.command("Target.getTargets", {}, undefined, bootTimeout);
+    const initial = await cdp.command("Target.getTargets", {}, undefined, bootTimeout);
+    cdp.startupBlanks = new Set((initial.targetInfos || [])
+      .filter(t => t.type === "page" && t.url === "about:blank").map(t => t.targetId));
   } catch (err) {
     cdp.close();
     if (proc.exitCode === null) {
@@ -1132,7 +1149,7 @@ function isSafeDailyFallback(response, args) {
     if (!["read", "read_list", "read_hover_menu", "assert", "wait", "wait_for"].includes(op)
         || Object.prototype.hasOwnProperty.call(action, "binding")
         || Object.prototype.hasOwnProperty.call(action, "remember_as")
-        || ["role", "name", "label", "scope", "within"].some((key) => Object.prototype.hasOwnProperty.call(action, key))) return false;
+        || ["role", "name", "label", "scope", "within", "frame"].some((key) => Object.prototype.hasOwnProperty.call(action, key))) return false;
     if (op === "read_list" && Object.prototype.hasOwnProperty.call(action, "selector")) return false;
     const selectors = [action.selector, action.item_selector, ...(Array.isArray(action.hover_selectors) ? action.hover_selectors : []), ...(Array.isArray(action.rule_selectors) ? action.rule_selectors : [])].filter((value) => typeof value === "string");
     if (selectors.some((selector) => /^(?:text|role|label|placeholder|testid)=/i.test(selector))) return false;
@@ -1731,9 +1748,22 @@ async function callTool(name, args, reqCtx = null) {
       if (!created || !created.targetId) throw new BridgeError("Target.createTarget returned no targetId");
       const targetId = created.targetId;
       if (!keepOpen && Array.isArray(openedTargetIds)) openedTargetIds.push(targetId);
-      const attached = await c.command("Target.attachToTarget", { targetId, flatten: true }, undefined, remainingBudget(deadlineMs, "Target.attachToTarget"));
+      const tracker = keepOpen ? null : createTaskPageTracker(c, targetId, (childId) => {
+        if (Array.isArray(openedTargetIds)) openedTargetIds.push(childId);
+      });
+      if (tracker && !c.discoveringPages) {
+        c.discoveringPages = await c.command("Target.setDiscoverTargets", { discover: true }, undefined, 800)
+          .then(() => true, () => false);
+      }
+      let attached;
+      try {
+        attached = await c.command("Target.attachToTarget", { targetId, flatten: true }, undefined, remainingBudget(deadlineMs, "Target.attachToTarget"));
+      } catch (err) {
+        if (tracker) await tracker.close();
+        throw err;
+      }
       if (!attached || !attached.sessionId) {
-        if (!keepOpen) await c.command("Target.closeTarget", { targetId }).catch(() => {});
+        if (tracker) await tracker.close();
         throw new BridgeError("Browser did not return a session for created target");
       }
       const sessionId = attached.sessionId;
@@ -1794,7 +1824,7 @@ async function callTool(name, args, reqCtx = null) {
         outerErr = err;
       } finally {
         await c.command("Target.detachFromTarget", { sessionId }).catch(() => {});
-        if (!keepOpen) await c.command("Target.closeTarget", { targetId }).catch(() => {});
+        if (tracker) await tracker.close();
       }
 
       if (outerErr) {
@@ -1889,7 +1919,7 @@ async function callTool(name, args, reqCtx = null) {
       for (let pIdx = 0; pIdx < pageSpecs.length; pIdx++) {
         checkCancelled(reqCtx);
         remainingBudget(deadlineMs, `pages[${pIdx}]`);
-        const keepThisTab = !closeAfter && !isMulti;
+        const keepThisTab = !closeAfter;
         const pageRes = await runSingleSpec(pageSpecs[pIdx], keepThisTab, openedTargetIds);
         pageResults.push(pageRes);
         if (!pageRes.ok && (pageRes.reason === "cancelled" || pageRes.reason === "timeout" || isWriteMulti)) {
@@ -1909,8 +1939,9 @@ async function callTool(name, args, reqCtx = null) {
       if (!visible && closeAfter && poolEntry && !poolEntry.visible) {
         const targetsRes = await c.command("Target.getTargets", {}, undefined, 1500).catch(() => null);
         const closedSet = new Set(openedTargetIds);
-        const hasOtherPages = (targetsRes?.targetInfos || []).some(
-          (t) => t.type === "page" && !closedSet.has(t.targetId) && String(t.url || "") !== "about:blank"
+        const hasOtherPages = !targetsRes || (targetsRes.targetInfos || []).some(
+          (t) => t.type === "page" && !closedSet.has(t.targetId) &&
+            !(t.url === "about:blank" && c.startupBlanks?.has(t.targetId))
         );
         if (!hasOtherPages) {
           browserClosed = await closePoolEntry(poolKey);
@@ -1981,13 +2012,21 @@ async function callTool(name, args, reqCtx = null) {
   const { profile, browser } = resolveScope(args);
   if (name === "close_tab") {
     const targetId = validString(args.target_id, "target_id", 256);
-    const c = await getCdp(profile, browser, false);
+    const key = `${profile}:${browser}`;
+    const entry = pool.get(key);
+    if (!entry || entry.visible || entry.cdp.closed) throw new BridgeError("No managed headless browser to close");
+    const c = entry.cdp;
     const result = await c.command("Target.getTargets");
     const target = (result.targetInfos || []).find((item) => item.targetId === targetId && item.type === "page");
     if (!target) throw new BridgeError(`Unknown page target_id: ${targetId}`);
-    await c.command("Target.closeTarget", { targetId: target.targetId });
-    touchPoolEntry(`${profile}:${browser}`);
-    return { ok: true, profile, browser, target_id: target.targetId };
+    const reply = await c.command("Target.closeTarget", { targetId: target.targetId });
+    if (reply.success === false) throw new BridgeError("Browser refused to close the page");
+    const remaining = await c.command("Target.getTargets", {}, undefined, 1000).catch(() => null);
+    const empty = remaining && !remaining.targetInfos.some(t => t.type === "page" && t.targetId !== targetId &&
+      !(t.url === "about:blank" && c.startupBlanks?.has(t.targetId)));
+    if (empty) await closePoolEntry(key);
+    else touchPoolEntry(key);
+    return { ok: true, profile, browser, target_id: target.targetId, ...(empty ? {browser_closed:true} : {}) };
   }
 
   const c = await getCdp(profile, browser, false);
@@ -2226,7 +2265,7 @@ async function handle(req, reqCtx = null) {
   if (method === "notifications/initialized" || (typeof method === "string" && method.startsWith("notifications/"))) return null;
   if (method === "initialize") {
     const version = req.params && req.params.protocolVersion || "2024-11-05";
-    return { jsonrpc: "2.0", id, result: { protocolVersion: version, capabilities: { tools: { listChanged: false } }, serverInfo: { name: "antigravity-edge-bridge", version: "1.7.0" } } };
+    return { jsonrpc: "2.0", id, result: { protocolVersion: version, capabilities: { tools: { listChanged: false } }, serverInfo: { name: "antigravity-edge-bridge", version: "1.8.0" } } };
   }
   if (method === "ping") return { jsonrpc: "2.0", id, result: {} };
   if (method === "tools/list") return { jsonrpc: "2.0", id, result: { tools: TOOLS } };

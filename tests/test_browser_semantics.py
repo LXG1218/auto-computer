@@ -65,7 +65,7 @@ eval('('+process.argv[1]+')')(page).then(result=>process.stdout.write(JSON.strin
     def test_final_action_redirect_requires_readback(self):
         code = browser_task._task_code("https://shop.example/orders", [{"op": "click", "selector": "button#submit"}], False)
         harness = r"""
-let current='https://shop.example/orders'; const page={url:()=>current,isClosed:()=>false,waitForLoadState:async()=>{},locator:s=>({waitFor:async()=>{},click:async()=>{current='https://shop.example/receipt'}}),context:()=>({pages:()=>[page]})};
+let current='https://shop.example/orders'; const page={url:()=>current,isClosed:()=>false,waitForLoadState:async()=>{},locator:s=>({waitFor:async()=>{},evaluate:async()=>false,click:async()=>{current='https://shop.example/receipt'}}),context:()=>({pages:()=>[page]})};
 eval('('+process.argv[1]+')')(page).then(x=>process.stdout.write(JSON.stringify(x)));
 """
         proc = subprocess.run(["node", "-e", harness, code], capture_output=True, text=True, encoding="utf-8", timeout=10)

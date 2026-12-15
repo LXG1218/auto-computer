@@ -199,9 +199,9 @@ def _norm_ctype(val):
     return s.lower()
 
 
-def _el_bounds(el):
+def _el_bounds(el, cached=False):
     try:
-        r = el.CurrentBoundingRectangle
+        r = el.CachedBoundingRectangle if cached else el.CurrentBoundingRectangle
         return {
             "x": int(r.left),
             "y": int(r.top),
@@ -209,20 +209,21 @@ def _el_bounds(el):
             "height": int(r.bottom - r.top),
         }
     except Exception:
-        return None
+        return _el_bounds(el) if cached else None
 
 
-def _el_patterns(el):
+def _el_patterns(el, cached=False):
     found = []
     for pname, prop_attr in PATTERN_CHECKS:
         prop_id = getattr(uia, prop_attr, None)
         if prop_id is None:
             continue
         try:
-            if bool(el.GetCurrentPropertyValue(prop_id)):
+            if bool(el.GetCachedPropertyValue(prop_id) if cached else el.GetCurrentPropertyValue(prop_id)):
                 found.append(pname)
         except Exception:
-            pass
+            if cached:
+                return _el_patterns(el)
     return found
 
 
@@ -247,34 +248,39 @@ def _el_is_selected(el):
         return None
 
 
-def _el_record(el, depth=None, include_patterns=True):
-    is_pw = False
+def _el_record(el, depth=None, include_patterns=True, cached=False):
+    def prop(current, cached_name):
+        try:
+            return getattr(el, cached_name if cached else current)
+        except Exception:
+            return getattr(el, current)
+    is_pw = True
     try:
-        is_pw = bool(el.CurrentIsPassword)
+        is_pw = bool(prop("CurrentIsPassword", "CachedIsPassword"))
     except Exception:
         pass
     try:
-        name = "<redacted>" if is_pw else _safe_str(el.CurrentName)
+        name = "<redacted>" if is_pw else _safe_str(prop("CurrentName", "CachedName"))
     except Exception:
         name = ""
     try:
-        auto_id = _safe_str(el.CurrentAutomationId)
+        auto_id = _safe_str(prop("CurrentAutomationId", "CachedAutomationId"))
     except Exception:
         auto_id = ""
     try:
-        ct = _ctype_name(el.CurrentControlType)
+        ct = _ctype_name(prop("CurrentControlType", "CachedControlType"))
     except Exception:
         ct = ""
     try:
-        cls = _safe_str(el.CurrentClassName)
+        cls = _safe_str(prop("CurrentClassName", "CachedClassName"))
     except Exception:
         cls = ""
     try:
-        enabled = bool(el.CurrentIsEnabled)
+        enabled = bool(prop("CurrentIsEnabled", "CachedIsEnabled"))
     except Exception:
         enabled = None
     try:
-        offscreen = bool(el.CurrentIsOffscreen)
+        offscreen = bool(prop("CurrentIsOffscreen", "CachedIsOffscreen"))
     except Exception:
         offscreen = None
     rec = {
@@ -284,13 +290,85 @@ def _el_record(el, depth=None, include_patterns=True):
         "className": cls,
         "isEnabled": enabled,
         "isOffscreen": offscreen,
-        "bounds": _el_bounds(el),
+        "bounds": _el_bounds(el, cached),
     }
     if depth is not None:
         rec["depth"] = depth
     if include_patterns:
-        rec["patterns"] = _el_patterns(el)
+        rec["patterns"] = _el_patterns(el, cached)
     return rec
+
+
+def _read_optional_pattern(el, pattern):
+    """Read bounded text/grid data without realizing or scrolling provider elements."""
+    try:
+        if bool(el.CurrentIsPassword):
+            return {"available": False, "error": "password controls are excluded"}
+    except Exception:
+        return {"available": False, "error": "control privacy state could not be verified"}
+    try:
+        if pattern == "text":
+            if not bool(el.GetCurrentPropertyValue(uia.UIA_IsTextPatternAvailablePropertyId)):
+                return {"available": False}
+            pat = el.GetCurrentPattern(uia.UIA_TextPatternId).QueryInterface(uia.IUIAutomationTextPattern)
+            content = str(pat.DocumentRange.GetText(4097))
+            return {"available": True, "content": content[:4096], "truncated": len(content) > 4096}
+        if pattern == "grid":
+            if not bool(el.GetCurrentPropertyValue(uia.UIA_IsGridPatternAvailablePropertyId)):
+                return {"available": False}
+            pat = el.GetCurrentPattern(uia.UIA_GridPatternId).QueryInterface(uia.IUIAutomationGridPattern)
+            rows, cols = int(pat.CurrentRowCount), int(pat.CurrentColumnCount)
+            cells = []
+            truncated = rows > 20 or cols > 10
+            incomplete = False
+            for row in range(min(rows, 20)):
+                values = []
+                for col in range(min(cols, 10)):
+                    try:
+                        cell = pat.GetItem(row, col)
+                        if bool(cell.CurrentIsPassword):
+                            values.append("<redacted>")
+                        elif bool(cell.GetCurrentPropertyValue(uia.UIA_IsValuePatternAvailablePropertyId)):
+                            vp = cell.GetCurrentPattern(uia.UIA_ValuePatternId).QueryInterface(uia.IUIAutomationValuePattern)
+                            raw = str(vp.CurrentValue)
+                            truncated |= len(raw) > 512
+                            values.append(raw[:512])
+                        else:
+                            raw = str(cell.CurrentName)
+                            truncated |= len(raw) > 512
+                            values.append(raw[:512])
+                    except Exception:
+                        incomplete = True
+                        values.append(None)
+                cells.append(values)
+            return {"available": True, "rowCount": rows, "columnCount": cols, "truncated": truncated,
+                    "incomplete": incomplete, "cells": cells}
+    except Exception:
+        return {"available": False, "error": f"{pattern} pattern read failed"}
+    return {"available": False}
+
+
+def _find_all_cached(raw, root, cond, inspect=False):
+    """Return UIA elements with frequently used attributes cached in one provider round-trip."""
+    try:
+        cache = raw.CreateCacheRequest()
+        properties = ["UIA_NamePropertyId", "UIA_AutomationIdPropertyId", "UIA_ControlTypePropertyId",
+                      "UIA_ClassNamePropertyId", "UIA_IsPasswordPropertyId"]
+        if inspect:
+            properties.extend(["UIA_BoundingRectanglePropertyId", "UIA_IsEnabledPropertyId", "UIA_IsOffscreenPropertyId"])
+            properties.extend(attr for _,attr in PATTERN_CHECKS)
+        for attr in properties:
+            pid = getattr(uia, attr, None)
+            if pid is not None:
+                cache.AddProperty(pid)
+        # Search descendants but only cache each match itself. Caching every
+        # subtree here repeats work and omits the current element's properties.
+        cache.TreeScope = uia.TreeScope_Element
+        arr = root.FindAllBuildCache(uia.TreeScope_Descendants, cond, cache)
+        int(arr.Length)  # Some providers return an invalid element array.
+        return arr, True
+    except Exception:
+        return root.FindAll(uia.TreeScope_Descendants, cond), False
 
 
 def _walk_controls(walker, root, max_depth, callback):
@@ -449,7 +527,7 @@ def mode_inspect(args, raw):
     if has_filter or (max_depth == 8 and scanned <= 1):
         try:
             cond = _build_condition(raw, ctype_filter, auto_id_filter)
-            arr = root.FindAll(uia.TreeScope_Descendants, cond)
+            arr, cached = _find_all_cached(raw, root, cond, inspect=True)
             count = int(arr.Length)
             if count > 0 and (len(controls) == 0 or has_filter):
                 deep_fallback = True
@@ -458,7 +536,9 @@ def mode_inspect(args, raw):
                 scanned = max(scanned, count + 1)
                 for i in range(count):
                     node = arr.GetElement(i)
-                    rec = _el_record(node, depth=None, include_patterns=True)
+                    if cached and name_rx and not _match_selector(node, {}, name_rx, cached=True):
+                        continue
+                    rec = _el_record(node, depth=None, include_patterns=True, cached=cached)
                     if name_rx and not name_rx.search(rec["name"]):
                         continue
                     if auto_id_filter and rec["automationId"] != auto_id_filter:
@@ -592,22 +672,29 @@ def mode_inspect(args, raw):
     }
 
 
-def _match_selector(el, sel, name_rx):
+def _match_selector(el, sel, name_rx, cached=False):
+    def get(current, cached_name):
+        if cached:
+            try:
+                return getattr(el, cached_name)
+            except Exception:
+                pass
+        return getattr(el, current)
     try:
         if sel.get("automationId") not in (None, ""):
-            if _safe_str(el.CurrentAutomationId) != str(sel["automationId"]):
+            if _safe_str(get("CurrentAutomationId", "CachedAutomationId")) != str(sel["automationId"]):
                 return False
         if sel.get("name") not in (None, ""):
-            if bool(el.CurrentIsPassword) or _safe_str(el.CurrentName) != str(sel["name"]):
+            if bool(get("CurrentIsPassword", "CachedIsPassword")) or _safe_str(get("CurrentName", "CachedName")) != str(sel["name"]):
                 return False
         if name_rx is not None:
-            if bool(el.CurrentIsPassword) or not name_rx.search(_safe_str(el.CurrentName)):
+            if bool(get("CurrentIsPassword", "CachedIsPassword")) or not name_rx.search(_safe_str(get("CurrentName", "CachedName"))):
                 return False
         if sel.get("controlType") not in (None, ""):
-            if _ctype_name(el.CurrentControlType).lower() != _norm_ctype(sel["controlType"]):
+            if _ctype_name(get("CurrentControlType", "CachedControlType")).lower() != _norm_ctype(sel["controlType"]):
                 return False
         if sel.get("className") not in (None, ""):
-            if _safe_str(el.CurrentClassName) != str(sel["className"]):
+            if _safe_str(get("CurrentClassName", "CachedClassName")) != str(sel["className"]):
                 return False
         return True
     except Exception:
@@ -617,6 +704,11 @@ def _match_selector(el, sel, name_rx):
 def _find_element(raw, walker, root, sel):
     index = int(sel.get("index", 0) or 0)
     require_unique = sel.get("_requireUnique") is True
+    # Mutations resolve safely by default. An explicit index is the caller's
+    # deliberate disambiguation; otherwise collect two matches to detect ambiguity.
+    mutating = str(sel.get("op", "")).lower() in {"set_value", "invoke", "select", "toggle", "expand", "collapse"}
+    explicit_index = "index" in sel and sel.get("index") is not None
+    require_unique = require_unique or (mutating and not explicit_index)
     stop_after = 2 if require_unique else index + 1
     name_rx = re.compile(sel["nameRegex"], re.IGNORECASE) if sel.get("nameRegex") else None
     found = []
@@ -628,11 +720,11 @@ def _find_element(raw, walker, root, sel):
             sel.get("automationId", ""),
             sel.get("name"),
         )
-        arr = root.FindAll(uia.TreeScope_Descendants, cond)
+        arr, cached = _find_all_cached(raw, root, cond)
         count = int(arr.Length)
         for i in range(count):
             node = arr.GetElement(i)
-            if _match_selector(node, sel, name_rx):
+            if _match_selector(node, sel, name_rx, cached=cached):
                 found.append(node)
                 if len(found) >= stop_after:
                     break
@@ -1107,15 +1199,45 @@ def _fg_search_open(hwnd, query):
         _restore_foreground(orig_fg, orig_cursor, expected_fg=hwnd)
 
 
-def _fg_ocr(hwnd):
+def _fg_ocr(hwnd, region=None, keywords=None, limit=100):
     _set_dpi_aware()
-    ocr = _capture_and_ocr(hwnd, prefer_bitblt=False)
+    ocr = _capture_window_image(hwnd, prefer_bitblt=False)
+    offset_x = offset_y = 0
+    if region is not None:
+        if not isinstance(region, (list, tuple)) or len(region) != 4:
+            raise ValueError("__fg_ocr__ region must be [x, y, width, height] in physical pixels")
+        offset_x, offset_y, width, height = (int(v) for v in region)
+        if offset_x < 0 or offset_y < 0 or width <= 0 or height <= 0 or offset_x + width > ocr["width"] or offset_y + height > ocr["height"]:
+            raise ValueError("__fg_ocr__ region exceeds captured window bounds")
+        image = ocr["image"].crop((offset_x, offset_y, offset_x + width, offset_y + height))
+    else:
+        width, height = ocr["width"], ocr["height"]
+        image = ocr["image"]
+    terms = [str(k).strip().casefold() for k in (keywords or []) if str(k).strip()]
+    lines = []
+    limit = max(1, min(500, int(limit)))
+    truncated = False
+    for line in _ocr_image(image, scale=2.0, enhance=True):
+        label = str(line.get("label", ""))
+        if terms and not any(term in label.casefold() for term in terms):
+            continue
+        if len(lines) >= limit:
+            truncated = True
+            break
+        line = dict(line)
+        line["x"] = round(float(line.get("x", 0)) + offset_x, 1)
+        line["y"] = round(float(line.get("y", 0)) + offset_y, 1)
+        line["cx"] = int(round(float(line.get("cx", 0)) + offset_x))
+        line["cy"] = int(round(float(line.get("cy", 0)) + offset_y))
+        lines.append(line)
     return {
         "ok": True,
         "method": ocr["method"],
+        "truncated": truncated,
         "windowOrigin": [ocr["left"], ocr["top"]],
         "windowSize": [ocr["width"], ocr["height"]],
-        "lines": ocr["lines"],
+        "region": {"x": offset_x, "y": offset_y, "width": width, "height": height},
+        "lines": lines,
     }
 
 
@@ -1399,6 +1521,28 @@ def _fg_type_verify(hwnd, text, anchor_text="", submit=False):
         _restore_foreground(orig_fg, orig_cursor, expected_fg=hwnd)
 
 
+def _toggle_to(pattern, target):
+    """Only take a second step when the provider confirmed a tri-state transition."""
+    state = int(pattern.CurrentToggleState)
+    for _ in range(2):
+        if state == target:
+            return
+        pattern.Toggle()
+        for delay in (0, .02, .04, .08, .12, .16, .20):
+            if delay:
+                time.sleep(delay)
+            observed = int(pattern.CurrentToggleState)
+            if observed != state:
+                break
+        else:
+            raise RuntimeError("Toggle unconfirmed. Read state before retrying")
+        state = observed
+        if state != 2:
+            break
+    if state != target:
+        raise RuntimeError("Toggle state did not reach desired value")
+
+
 def mode_batch(args, raw):
     hwnd = _validate_hwnd(args.get("hwnd"))
     if isinstance(args.get("actions"), list):
@@ -1487,7 +1631,7 @@ def mode_batch(args, raw):
                 continue
 
             if op == "read" and act.get("automationId") == "__fg_ocr__":
-                res = _fg_ocr(hwnd)
+                res = _fg_ocr(hwnd, act.get("region"), act.get("keywords"), act.get("limit", 100))
                 step_res["fgOcrResult"] = res
                 results.append(step_res)
                 continue
@@ -1517,8 +1661,15 @@ def mode_batch(args, raw):
             if el is None:
                 if act.get("_requireUnique"):
                     raise RuntimeError("Binding selector must resolve to one control. Inspect the target before continuing")
+                if match_count > 1 and act.get("index") is None:
+                    raise RuntimeError("Ambiguous selector. Refine the selector or supply a verified index before writing")
                 raise RuntimeError(f"Selector matched {match_count} element(s); index {act.get('index', 0)} not found")
-            step_res["target"] = _el_record(el, include_patterns=True)
+            if op in ("invoke", "set_value", "select", "toggle", "expand", "collapse"):
+                rx = re.compile(act["nameRegex"], re.IGNORECASE) if act.get("nameRegex") else None
+                if not _match_selector(el, act, rx):
+                    raise RuntimeError("Target changed since lookup. Reinspect before writing")
+            target_record = _el_record(el, include_patterns=op != "read" or act.get("key") in (None, "patterns"))
+            step_res["target"] = target_record
 
             if op == "set_value":
                 if bool(el.CurrentIsPassword):
@@ -1561,13 +1712,7 @@ def mode_batch(args, raw):
                 else:
                     want_on = str(desired).lower() in ("on", "true", "1", "checked")
                     target_state = 1 if want_on else 0
-                    for _ in range(3):
-                        if int(pat.CurrentToggleState) == target_state:
-                            break
-                        pat.Toggle()
-                        time.sleep(0.05)
-                    if int(pat.CurrentToggleState) != target_state:
-                        raise RuntimeError("Toggle state did not reach desired value")
+                    _toggle_to(pat, target_state)
                 step_res["toggleState"] = _el_toggle_state(el)
 
             elif op in ("expand", "collapse"):
@@ -1580,13 +1725,18 @@ def mode_batch(args, raw):
                     pat.Collapse()
 
             elif op == "read":
-                info = _el_record(el, include_patterns=True)
-                info["toggleState"] = _el_toggle_state(el)
-                info["isSelected"] = _el_is_selected(el)
                 key = act.get("key")
+                info = dict(target_record)
+                if key in (None, "toggleState"):
+                    info["toggleState"] = _el_toggle_state(el)
+                if key in (None, "isSelected"):
+                    info["isSelected"] = _el_is_selected(el)
                 if key:
                     step_res["key"] = key
-                    step_res["readValue"] = info.get(key)
+                    if key in ("text", "grid"):
+                        step_res["readValue"] = _read_optional_pattern(el, key)
+                    else:
+                        step_res["readValue"] = info.get(key)
                 else:
                     step_res["info"] = info
 

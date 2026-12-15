@@ -125,6 +125,7 @@ def collect_status(profile: str = "Default") -> dict[str, Any]:
             "version": version,
             "running": running,
             "namedPipeReady": bool(exe and tools["node"]["executable"]),
+            "quietPairSaved": (get_auto_computer_home() / "secrets" / f"quiet-{name}.dpapi").is_file(),
             "playwrightExtension": {
                 "installed": ext_ver is not None,
                 "version": ext_ver,
@@ -183,7 +184,7 @@ def _print_report(status: dict[str, Any]) -> None:
         tok_text = {"dpapi_file": "本机已保存 (DPAPI)", "process_environment": "当前进程已配置"}.get(ext["tokenSource"], "未配置")
         print(
             f"  [{label} v{b['version'] or '?'}] 运行中={b['running']} | 命名管道(auto/kept)={b['namedPipeReady']} | "
-            f"Playwright扩展={ext_text} | 令牌={tok_text}"
+            f"Playwright扩展={ext_text} | 令牌={tok_text} | 后台扩展配对记录={'已有' if b.get('quietPairSaved') else '无'}"
         )
 
 
