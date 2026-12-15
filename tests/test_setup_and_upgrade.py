@@ -1,5 +1,6 @@
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -70,8 +71,9 @@ class SetupAndUpgradeTests(unittest.TestCase):
             (cli_dir / "package.json").write_text('{"version":"0.1.25"}', encoding="utf-8")
             (cli_dir / "playwright-cli.js").write_text("// fixture\n", encoding="utf-8")
             other_server = {"command": "example", "args": ["--example"]}
+            managed_server_extras = {"command": "old-command", "args": ["old-arg"], "customField": {"keep": True}, "env": {"CUSTOM_KEEP": "yes"}}
             generic_path = home_dir / "mcp-config.json"
-            generic_path.write_text(json.dumps({"mcpServers": {"unrelated": other_server}}), encoding="utf-8")
+            generic_path.write_text(json.dumps({"mcpServers": {"unrelated": other_server, "edge-devtools": managed_server_extras}}), encoding="utf-8")
             cmd = [
                 "powershell.exe",
                 "-NoProfile",
@@ -110,6 +112,9 @@ class SetupAndUpgradeTests(unittest.TestCase):
             self.assertTrue((home_dir / "setup-auth.ps1").is_file())
             config = json.loads((home_dir / "mcp-config.json").read_text(encoding="utf-8"))
             self.assertEqual(other_server, config["mcpServers"]["unrelated"])
+            self.assertEqual({"keep": True}, config["mcpServers"]["edge-devtools"]["customField"])
+            self.assertEqual("yes", config["mcpServers"]["edge-devtools"]["env"]["CUSTOM_KEEP"])
+            self.assertNotEqual("old-command", config["mcpServers"]["edge-devtools"]["command"])
             browser_env = config["mcpServers"]["edge-devtools"]["env"]
             self.assertEqual(Path(sys.executable), Path(browser_env["AUTO_COMPUTER_PYTHON"]))
             self.assertEqual(Path(cmd[cmd.index("-ToolsDir") + 1]), Path(browser_env["AUTO_COMPUTER_TOOLS_DIR"]))
@@ -144,6 +149,59 @@ class SetupAndUpgradeTests(unittest.TestCase):
                 self.assertIn(expected_tool, {tool["name"] for tool in tools})
                 if server_name == "edge-devtools":
                     self.assertIn("http/https", replies[1]["result"]["structuredContent"]["error"])
+
+            config_before_skip = (home_dir / "mcp-config.json").read_bytes()
+            skip_proc = subprocess.run(
+                cmd + ["-SkipNode", "-SkipMcpConfig"], env=child_env,
+                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60,
+            )
+            self.assertEqual(0, skip_proc.returncode, msg=f"SkipMcpConfig failed:\n{skip_proc.stdout}\n{skip_proc.stderr}")
+            self.assertEqual(config_before_skip, (home_dir / "mcp-config.json").read_bytes())
+            self.assertNotIn("Generic stdio MCP config:", skip_proc.stdout)
+            self.assertNotIn("Codex MCP registered", skip_proc.stdout)
+
+    def test_failed_final_check_does_not_publish_runtime_marker(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home_dir = Path(tmp) / "AutoComputer"
+            home_dir.mkdir(parents=True)
+            previous_runtime = b'{"build_id":"previous-good-build"}\n'
+            (home_dir / "runtime.json").write_bytes(previous_runtime)
+            sentinel_mcp = home_dir / "mcp" / "edge_mcp.cjs"
+            sentinel_mcp.parent.mkdir(parents=True)
+            sentinel_mcp.write_bytes(b"previous mcp runtime")
+            sentinel_skill = home_dir / "skills" / "auto-computer" / "SKILL.md"
+            sentinel_skill.parent.mkdir(parents=True)
+            sentinel_skill.write_bytes(b"previous installed skill")
+            config = home_dir / "mcp-config.json"
+            config.write_bytes(b'{"mcpServers":{"preserve":{"command":"unrelated"}}}\n')
+            tools_dir = home_dir / "tools"
+            cli_dir = tools_dir / "playwright" / "node_modules" / "@playwright" / "cli"
+            cli_dir.mkdir(parents=True)
+            (cli_dir / "package.json").write_text('{"version":"0.1.25"}', encoding="utf-8")
+            (cli_dir / "playwright-cli.js").write_text("// fixture\n", encoding="utf-8")
+            powershell = shutil.which("powershell.exe")
+            self.assertIsNotNone(powershell)
+            host_profile = Path(tmp) / "user-profile"
+            host_skill = host_profile / ".codex" / "skills" / "auto-computer" / "SKILL.md"
+            host_skill.parent.mkdir(parents=True)
+            host_skill.write_bytes(b"previous host skill")
+            proc = subprocess.run(
+                [
+                    "powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass",
+                    "-File", str(REPO_ROOT / "install.ps1"),
+                    "-Target", "generic", "-HomeDir", str(home_dir),
+                    "-PythonExe", powershell, "-ToolsDir", str(tools_dir),
+                    "-NoUserEnv", "-SkipNode",
+                ],
+                env={**os.environ, "USERPROFILE": str(host_profile)},
+                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60,
+            )
+            self.assertNotEqual(0, proc.returncode, msg=proc.stdout)
+            self.assertEqual(previous_runtime, (home_dir / "runtime.json").read_bytes())
+            self.assertEqual(b"previous mcp runtime", sentinel_mcp.read_bytes())
+            self.assertEqual(b"previous installed skill", sentinel_skill.read_bytes())
+            self.assertEqual(b'{"mcpServers":{"preserve":{"command":"unrelated"}}}\n', config.read_bytes())
+            self.assertEqual(b"previous host skill", host_skill.read_bytes())
 
 
 if __name__ == "__main__":

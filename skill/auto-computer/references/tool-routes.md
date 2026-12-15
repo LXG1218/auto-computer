@@ -23,21 +23,24 @@ $py = if ($env:AUTO_COMPUTER_PYTHON) { $env:AUTO_COMPUTER_PYTHON } else { $runti
 ## 域 2：网页自动化
 
 ### 1) `edge-devtools` MCP（命名管道：`auto` 匿名 / `kept` 专用登录）
-- 入口：`%AUTO_COMPUTER_HOME%\mcp\edge_mcp.cjs`（0 TCP 端口、0 Allow 弹窗、0 横幅）。
+- 入口为 `%AUTO_COMPUTER_HOME%\mcp\edge_mcp.cjs`。按本机规则指定浏览器，保留网络分流。公开页默认无头，后台请求不能接入已显示或正在显示的专用窗口。
 - `open_and_run` / `list_tabs` / `inspect_tab` / `open_tab` / `close_tab` / `run_actions` / `stop_auto_browser`：
   - `profile="auto"`（默认）：匿名临时/隔离任务；
-  - `profile="kept"`：专用长期保留登录空间（`profiles/<browser>-kept`），适合日常浏览器未打开该站点的登录态后台任务；首次登录传 `visible: true`。
+  - `profile="kept"` 是独立持久登录空间（`profiles/<browser>-kept`）。用户明确要求可见的首次登录时才传 `visible:true`。该空间不继承日常账号，核对登录身份后才可处理账号数据。
   - `open_and_run` 已通过 `read` 或 `read_list` 返回所需数据时默认跳过正文摘要；多页同批读取可传 `urls` / `pages` 复用同一个无头浏览器并在整批结束后统一关闭；后台无头（`visible=false`、`close_after=true`）抓完无残余页面时自动退出浏览器并置 `browser_closed=true`（无需再调 `stop_auto_browser`）；任何 `visible=true` 可见窗永不自动回收。`inspect_tab` 支持 `selector`/`control_type`/`text_contains`/`max_candidates`/`text_limit=0` 定向过滤；`read_list` 支持在 >500 项列表上按 `limit` 切片。
 
 ### 2) 日常浏览器
 
 - 首选 `daily_browser_run`。例如 `{"browser":"edge","profile":"Default","url":"https://example.com/orders","actions":[{"op":"read","selector":"#order-count"}]}`。工具在获准会话中确认目标 URL 后才操作，并集中处理连接和断开。动作支持 `read`（支持 `as:"text"|"count"|"attribute"`，返回格式与专用浏览器一致）、`wait_for`、`read_list`、`click`、`fill`、`select`、`check`、`uncheck`。有动作时默认跳过额外摘要。
 - 默认使用已配对的日常浏览器配置。打开网址时传 `open_site:true`，允许在同一配置中导航空白页。继续已有对话、表单或草稿时保留默认的精确 URL 匹配。
-- 收到 `foreground_handoff_required` 时由 Agent 接手恢复。先用 `windows-uia` 检查同一浏览器配置里目标页是否已打开。打开新网站时可以用该 Chrome/Edge 的可执行文件传 `--profile-directory=<配置目录>` 和目标网址，或借用已核实配置的窗口打开网址。继续已有对话时通过浏览器界面找原标签，核对完整网址并保留草稿；无法确认原标签时报告缺失。页面与所需控件就绪后优先交回后台，仍无法后台接手时用已有前台流程短暂完成。只有需要本人验证时才请用户操作。
-- 已核实目标 profile、标签与 HWND 对应关系，且只需恢复绘制时，先用 `windows-uia.window_lifecycle(action="restore", hwnd, pid, bounds)` 无激活恢复窗口。优先重试后台读取或尚未执行的动作。结束时用同一 MCP 的 `window_lifecycle(action="finish", lease_id)` 归还窗口状态。窗口本来未最小化、焦点变化或用户已接管时，按返回结果继续，保留用户当前状态。
+- 后台不得用浏览器命令行打开网站、切标签、还原窗口、抢焦点或开启原生调试。没有目标配置的正常窗口时不启动日常浏览器。Edge 新建连接只在该配置唯一普通窗口本就在前台时尝试，已授权且已连接的会话可在后台复用。窗口改变立即核查，不抢回用户焦点。
+- 后台任务不能借前台补救。公开任务可用同浏览器的 `auto`。用户允许独立登录时，仅默认配置新开站点的简单只读任务可同时传 `open_site:true` 和 `fallback_to_kept:true`。检查返回的 `fallback_used` 与账号。保留原会话、草稿、写操作和续接任务的配置。专用空间已独立授权且核验账号后，可直接使用 `open_and_run(profile="kept")`。
+- **按名称找控件**。先用 `{"op":"inspect","scope":"main","filter":"保存","limit":5}` 查看 DOM 候选，或加 `"format":"aria"` 按可访问性树查看。按需减小 `read.text_limit`。写操作用唯一精确匹配，例如 `[{"op":"fill","label":"订单号","value":"A100"},{"op":"read","role":"textbox","name":"订单号"}]`。控件重名时加 `scope`，不盲点第一个。ARIA 不可用时可单独重读 controls。
+- **同页连续操作**。开始时传 `keep_session:true`。下一次传相同浏览器、配置、URL 和最新 `continuation`，省略 `open_site`。每次续用后票据轮换，空闲 45 秒释放。最后一次省略 `keep_session`。页面、URL 或票据变化时重新只读核验。
+- **增量与记忆**。完整的末步 `inspect` 返回 `view_id` 时，续用同一筛选可传 `delta_base`。按 `changes[].index` 从 0 起替换或追加条目，再按 `count` 截短。返回 `items` 时以整份新结果为准。稳定的 `read` / `read_list` 可加 `remember_as:"order_count"`，确认 `saved_bindings` 后，在相同站点完整 URL、浏览器和配置中用 `{"op":"read","binding":"order_count"}` 读取。只保存已核验的简单定位信息，禁用订单号、个人信息等动态内容作名称。别名不能执行写入。
 - 若返回 `needs_readback`，先核对实际状态，再决定如何继续。已完成的写操作不得重复。
 - 若保存、发送或导出后跳页或读回失败，先查原账号里的回执或落盘文件。只有确定尚未执行的动作才能改用其他路线。
-- MCP 不可用时走 CLI。`reconnect` 本身会检查状态。`status` 用于排障。
+- MCP 不可用时可向 `browser_task.py` 的标准输入传同样的 JSON。以下命令只用于排障。初次配对需用户在场，禁止用命令行绕过授权。
 
 ```powershell
 & $py .\scripts\browser_session.py reconnect --browser edge --profile Default --strict-foreground
@@ -50,10 +53,10 @@ $py = if ($env:AUTO_COMPUTER_PYTHON) { $env:AUTO_COMPUTER_PYTHON } else { $runti
    - 已知目标窗口和已验证绑定时，直接调用 `run_actions`。示例 `{"hwnd":"0x12345","binding_app":"Example","actions":[{"op":"invoke","binding":"apply"},{"op":"read","binding":"status","key":"name"}]}`。`binding_app` 用窗口所属进程名（省略 `.exe`），`binding` 用已登记的动作名。工具核对 PID 并要求绑定只命中一个控件。出现失败时按返回的步骤结果定向检查，再继续尚未完成的动作。
    - MSAA 绑定仅做唯一的只读定位。Win32 绑定仅对已验证的原生编辑控件做 `set_value` 并读回。两条路线各用一个单动作调用。原先的 UIA 绑定继续支持批量。
    - 需要找控件时，先按进程 `list_windows`（Win32 进程内直查，不拉起 UIA 守护进程；默认已过滤输入法/0×0 噪声窗，必要时传 `include_hidden:true`），再用控件名或 ID 定向 `inspect_window`。重复查看同一窗口、同一筛选时可传上次完整结果的 `tree_id` 作 `delta_base`。后台执行仍强制 `AutoSetFocus=false`（空闲 10 分钟自动回收守护进程）。
-   - **短暂借前台**：`foreground_desktop`（传 `foreground=true`、`expected_pid`、`expected_bounds`、`expected_foreground`）。`click`/`drag` 自动先检 `POINT_COVERED` 遮挡；所有输入动作自动触发 `foreground_guard.py` 屏幕边缘光晕、顶部窄提示条与 `Esc` 急停，动作完即收起。
+   - **短暂借前台**。仅确需鼠标时使用 `foreground_desktop`（传 `foreground=true`、`expected_pid`、`expected_bounds`、`expected_foreground`）。`click`/`drag` 自动先检 `POINT_COVERED` 遮挡。保留极光提示与 `Esc` 急停。仅在该前台步骤需要显示已确认的目标窗口时，才可用 `window_lifecycle(action="restore", hwnd, pid, bounds)`，最后用同一实例 `action="finish", lease_id` 归还。用户切换窗口时保持现状。
    - **无文字图标**：宿主具备看图能力时，可针对可见目标窗口调用 `foreground_desktop(action="screenshot", region=[x,y,width,height])`，坐标是窗口内物理像素。把候选图中位置加上 `screenBounds` 左上角与 `cropOffset`。有唯一候选后，用同一 MCP 实例的 `screenshotId` 调单点 `click_batch`。截图过期、遮挡、布局变化或用户接管时重新确认目标。点后检查页面／控件状态或输出文件。
    - **同窗多点前台点击**：先用 `foreground_desktop(action="screenshot")` 取得 `screenshotId`。已确认同一窗口里有多个稳定且互不影响的点击点时，一次调用 `action="click_batch"`，传 `screenshot_id`、按执行顺序排列的 `points=[[x,y],...]`（物理屏幕坐标）及前台核验参数。本机逐点复核并依次点击。用户接管或目标发生变化时，按返回的部分执行结果核验已完成的动作，再用新截图规划剩余点。动作间确需等待界面稳定时才传 `interval_ms`。
-   - **静默启动**：`launch_registered_app(id)` 仅启动 `%AUTO_COMPUTER_HOME%\adapters\launch\<id>.json` 已核验应用（`SW_SHOWMINNOACTIVE`）。
+   - **静默启动**。仅对 `%AUTO_COMPUTER_HOME%\adapters\launch\<id>.json` 已核验的桌面应用使用 `launch_registered_app(id)`。启动前核对实际文件版本，应用升级后先重新验证后台启动方式。Chrome 和 Edge 一律走网页工具，禁止通过桌面启动器、外链或命令行补开可见窗口。
    - **自绘无控件桌面应用（如微信 4.x `Weixin`、QQ/钉钉/飞书/千牛等）**：
      - 碰到桌面应用先查 `adapter_registry.py profile-get <AppName>`；已知控件树为空（如微信 4.x 进程 `Weixin` / 窗类 `Qt51514QWindowIcon`）**直接跳过 `inspect_window` 找子控件**，且勿在无桌面会话的 shell 中调 `GetWindowRect`。
      - **单次前台发消息（首推，1 次调用省 `list_windows` + 1 次极光）**：`run_actions(process="Weixin", allow_foreground=true, actions=[{"op":"set_value","automationId":"__fg_search_and_send__","name":"<联系人>","value":"<消息>"}])`（强核验 `headerMatched=true` 后才输入，未匹配或重名中止；内置 2x 放大 OCR + 像素差分抗换字体核验、动态分界与 `Enter`/按钮发送）。也可传 `hwnd` 或分步调 `__fg_search_open__` 与 `__fg_send_message__`。

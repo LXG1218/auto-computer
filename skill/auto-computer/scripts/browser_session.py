@@ -70,6 +70,8 @@ def _profile_slug(profile: str) -> str:
 
 def _default_session(browser: str, profile: str) -> str:
     suffix = "default" if profile.casefold() == "default" else f"p-{_profile_slug(profile)}"
+    if len(suffix) > 56:
+        suffix = "h-" + _scope_key(browser, profile)[:32]
     return f"auto-computer-{browser}-{suffix}"
 
 
@@ -126,10 +128,14 @@ def _owner_record(browser: str, profile: str) -> dict[str, Any] | None:
         return None
 
 
-def _write_owner(browser: str, profile: str, request_id: str, session: str, *, detachable: bool = False) -> None:
+def _write_owner(browser: str, profile: str, request_id: str, session: str, *,
+                 detachable: bool = False, lease: dict[str, Any] | None = None) -> None:
     path = _owner_path(browser, profile)
     path.parent.mkdir(parents=True, exist_ok=True)
-    _atomic_write(path, json.dumps({"request_id": request_id, "session": session, "detachable": detachable}, separators=(",", ":")).encode("utf-8"))
+    record = {"request_id": request_id, "session": session, "detachable": detachable}
+    if lease is not None:
+        record["lease"] = lease
+    _atomic_write(path, json.dumps(record, separators=(",", ":")).encode("utf-8"))
 
 
 def _clear_owner(browser: str, profile: str, request_id: str) -> bool:
@@ -211,6 +217,9 @@ def _token_source(browser: str, profile: str) -> tuple[str | None, str]:
 
 def _cli_env() -> dict[str, str]:
     env = os.environ.copy()
+    # An inherited client setting must not close or adopt the user's tabs.
+    for key in ("PLAYWRIGHT_MCP_CLOSE_TABS_ON_DISCONNECT", "PLAYWRIGHT_MCP_RESUME_SESSION"):
+        env.pop(key, None)
     env["NO_UPDATE_NOTIFIER"] = "1"
     node_opts = env.get("NODE_OPTIONS", "").strip()
     if "--dns-result-order" not in node_opts:
@@ -224,6 +233,7 @@ def _cli_list() -> dict[str, Any]:
     node = os.environ.get("AUTO_COMPUTER_NODE") or "node"
     proc = subprocess.run(
         [node, str(CLI), "--json", "list", "--all"],
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         capture_output=True,
         text=True,
         encoding="utf-8",
@@ -254,7 +264,7 @@ def _browser_version(exe: str) -> tuple[int, ...] | None:
 
 
 def _window_snapshot(browser_exe: str) -> dict[str, Any] | None:
-    """Read foreground HWND and active target window caption without exposing either."""
+    """Read foreground state and minimized state for matching browser windows."""
     if os.name != "nt":
         return None
     try:
@@ -271,6 +281,8 @@ def _window_snapshot(browser_exe: str) -> dict[str, Any] | None:
         user32.GetWindowTextW.restype = ctypes.c_int
         user32.IsWindowVisible.argtypes = [wintypes.HWND]
         user32.IsWindowVisible.restype = wintypes.BOOL
+        user32.IsIconic.argtypes = [wintypes.HWND]
+        user32.IsIconic.restype = wintypes.BOOL
         kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
         kernel32.OpenProcess.restype = wintypes.HANDLE
         kernel32.QueryFullProcessImageNameW.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD)]
@@ -282,40 +294,43 @@ def _window_snapshot(browser_exe: str) -> dict[str, Any] | None:
         foreground_value = user32.GetForegroundWindow()
         foreground_hwnd = int(foreground_value or 0)
 
-        def window_info(hwnd: int) -> tuple[bool, str]:
+        def window_info(hwnd: int) -> tuple[bool, str, bool]:
             pid = wintypes.DWORD()
             user32.GetWindowThreadProcessId(wintypes.HWND(hwnd), ctypes.byref(pid))
             if not pid.value:
-                return False, ""
+                return False, "", False
             handle = kernel32.OpenProcess(process_query_limited_information, False, pid.value)
             if not handle:
-                return False, ""
+                return False, "", False
             try:
                 capacity = wintypes.DWORD(32768)
                 buffer = ctypes.create_unicode_buffer(capacity.value)
                 if not kernel32.QueryFullProcessImageNameW(handle, 0, buffer, ctypes.byref(capacity)):
-                    return False, ""
-                if os.path.basename(buffer.value).casefold() != target_basename:
-                    return False, ""
+                    return False, "", False
+                if os.path.basename(buffer.value).casefold() != target_basename or (
+                    os.path.isabs(browser_exe) and os.path.normcase(buffer.value) != os.path.normcase(browser_exe)
+                ):
+                    return False, "", False
             finally:
                 kernel32.CloseHandle(handle)
             length = user32.GetWindowTextLengthW(wintypes.HWND(hwnd))
             title = ctypes.create_unicode_buffer(max(1, int(length) + 1))
             user32.GetWindowTextW(wintypes.HWND(hwnd), title, len(title))
-            return True, title.value
+            minimized = bool(user32.IsIconic(wintypes.HWND(hwnd)))
+            return True, title.value, minimized
 
         foreground_is_browser = False
         if foreground_hwnd:
-            foreground_is_browser, _ = window_info(foreground_hwnd)
+            foreground_is_browser, _, _ = window_info(foreground_hwnd)
 
-        candidates: list[tuple[int, str]] = []
+        candidates: list[tuple[int, str, bool]] = []
         callback_type = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
 
         def visit(hwnd: int, _lparam: int) -> bool:
             if user32.IsWindowVisible(wintypes.HWND(hwnd)):
-                matches, caption = window_info(int(hwnd))
+                matches, caption, minimized = window_info(int(hwnd))
                 if matches:
-                    candidates.append((int(hwnd), caption))
+                    candidates.append((int(hwnd), caption, minimized))
             return True
 
         callback = callback_type(visit)
@@ -329,6 +344,10 @@ def _window_snapshot(browser_exe: str) -> dict[str, Any] | None:
             "foreground_is_browser": foreground_is_browser,
             "target_hwnd": target[0] if target else None,
             "target_caption": target[1] if target else None,
+            "browser_windows": [
+                {"hwnd": hwnd, "is_minimized": minimized}
+                for hwnd, _caption, minimized in candidates
+            ],
         }
     except Exception:
         return None
@@ -367,6 +386,115 @@ def _foreground_result(before: dict[str, Any] | None, after: dict[str, Any] | No
         caption_preserved = _captions_equivalent(before_caption, after_caption)
     foreground_check = "changed" if after_browser and not same_window else "preserved"
     return foreground_check, caption_preserved
+
+
+def _background_window_status(before: dict[str, Any] | None, after: dict[str, Any] | None) -> str:
+    """Detect foreground acquisition, visible new windows and restores."""
+    if before is None or after is None:
+        return "unavailable"
+    before_windows = {
+        int(item["hwnd"]): bool(item["is_minimized"])
+        for item in before.get("browser_windows", [])
+        if isinstance(item, dict) and "hwnd" in item and "is_minimized" in item
+    }
+    after_windows = {
+        int(item["hwnd"]): bool(item["is_minimized"])
+        for item in after.get("browser_windows", [])
+        if isinstance(item, dict) and "hwnd" in item and "is_minimized" in item
+    }
+    if ("foreground_hwnd" in before and after.get("foreground_is_browser")
+            and after.get("foreground_hwnd") != before["foreground_hwnd"]):
+        return "changed"
+    minimized_before = {hwnd for hwnd, is_minimized in before_windows.items() if is_minimized}
+    if any(hwnd not in after_windows or not after_windows[hwnd] for hwnd in minimized_before):
+        return "changed"
+    if any(hwnd not in before_windows and not is_minimized for hwnd, is_minimized in after_windows.items()):
+        return "changed"
+    if not minimized_before and not (before_windows and "foreground_hwnd" in before and "foreground_hwnd" in after):
+        return "unavailable"
+    return "preserved"
+
+
+@contextmanager
+def _window_events():
+    """Catch transient restores and focus changes between the endpoint checks."""
+    if os.name != "nt":
+        yield lambda *_: False
+        return
+    import win32gui
+
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    callback_type = ctypes.WINFUNCTYPE(None, wintypes.HANDLE, wintypes.DWORD, wintypes.HWND,
+                                      wintypes.LONG, wintypes.LONG, wintypes.DWORD, wintypes.DWORD)
+    user32.SetWinEventHook.argtypes = [wintypes.DWORD, wintypes.DWORD, wintypes.HMODULE,
+                                       callback_type, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD]
+    user32.SetWinEventHook.restype = wintypes.HANDLE
+    user32.UnhookWinEvent.argtypes = [wintypes.HANDLE]
+    activated, restored = set(), set()
+
+    @callback_type
+    def callback(_hook, event, hwnd, obj, child, _thread, _tick):
+        if hwnd and not obj and not child:
+            (activated if event == 3 else restored).add(int(hwnd))
+
+    def changed(before, after):
+        # OUTOFCONTEXT callbacks run on the installing thread when it pumps messages.
+        win32gui.PumpWaitingMessages()
+        if not before:
+            return False
+        initial = before.get("browser_windows", [])
+        targets = {item["hwnd"] for item in initial + (after or {}).get("browser_windows", [])}
+        minimized = {item["hwnd"] for item in initial if item["is_minimized"]}
+        return bool((activated & (targets - {before.get("foreground_hwnd")})) or restored & minimized)
+
+    # EVENT_SYSTEM_FOREGROUND and EVENT_SYSTEM_MINIMIZEEND. Never move a window back.
+    hooks = [user32.SetWinEventHook(event, event, None, callback, 0, 0, 0) for event in (3, 23)]
+    try:
+        yield changed
+    finally:
+        for hook in hooks:
+            if hook:
+                user32.UnhookWinEvent(hook)
+
+
+def _profile_window_ids(browser: str, profile: str, snapshot: dict[str, Any]) -> set[int]:
+    """Match ordinary Windows Chromium windows, not startup boost, PWAs or another profile."""
+    from win32com.propsys import propsys, pscon
+    import win32gui
+
+    app_id = "Chrome" if browser == "chrome" else "MSEdge"
+    if profile.casefold() != "default":
+        # Chromium's Windows app id suffix is the sanitized data and profile directories.
+        app_id += ".UserData." + re.sub("[^a-zA-Z0-9]", "", profile)
+    matches = set()
+    for window in snapshot.get("browser_windows", []):
+        hwnd = window["hwnd"]
+        try:
+            if win32gui.GetClassName(hwnd) != "Chrome_WidgetWin_1":
+                continue
+            props = propsys.SHGetPropertyStoreForWindow(hwnd, propsys.IID_IPropertyStore)
+            actual = props.GetValue(pscon.PKEY_AppUserModel_ID).GetValue()
+            if actual and actual.casefold() == app_id.casefold():
+                matches.add(hwnd)
+        except Exception:
+            continue  # A disappearing or unidentified window is not a safe launch target.
+    return matches
+
+
+def _background_attach_blocker(browser: str, profile: str, snapshot: dict[str, Any] | None) -> str | None:
+    if not snapshot or not snapshot.get("browser_windows"):
+        return "no_existing_browser_window"
+    try:
+        matches = _profile_window_ids(browser, profile, snapshot)
+    except (ImportError, OSError):
+        matches = set()
+    if not matches:
+        return "no_verified_profile_window"
+    # Edge 159 has restored minimized windows even with --open-in-background.
+    # A live extension connection can still be used without launching the browser.
+    if browser == "edge" and matches != {snapshot.get("foreground_hwnd")}:
+        return "edge_background_attach_may_activate_window"
+    return None
 
 
 def _profile_root(browser: str, profile: str) -> Path:
@@ -535,7 +663,8 @@ def _status(browser: str, profile: str, session: str) -> dict[str, Any]:
     exe = _browser_exe(browser)
     data = _cli_list()
     version = _browser_version(exe)
-    running = _is_running("msedge.exe" if browser == "edge" else "chrome.exe")
+    snapshot = _window_snapshot(exe)
+    running = bool(snapshot and snapshot.get("browser_windows"))
     token, token_source = _token_source(browser, profile)
     extension_version = _extension_version(browser, profile)
     existing = _find_session(data, session, browser, profile)
@@ -548,7 +677,9 @@ def _status(browser: str, profile: str, session: str) -> dict[str, Any]:
     extension_installed = extension_version is not None
     extension_background_supported = _version_at_least(extension_version, (0, 5, 0))
     already_reusable = attached and bool(existing.get("compatible"))
-    can_reconnect = bool(token and running and extension_background_supported and not conflict)
+    window_blocker = None if already_reusable else _background_attach_blocker(browser, profile, snapshot)
+    can_reconnect = bool(token and not window_blocker and supports_native_background
+                         and extension_background_supported and not conflict)
     blockers: list[str] = []
     if conflict:
         blockers.append(
@@ -556,8 +687,10 @@ def _status(browser: str, profile: str, session: str) -> dict[str, Any]:
             if existing.get("conflict_reason") == "profile_mismatch_or_unverified"
             else "session_name_in_use_by_another_browser"
         )
-    if not running and not already_reusable:
-        blockers.append("browser_not_running")
+    if window_blocker:
+        blockers.append(window_blocker)
+    if not supports_native_background and not already_reusable:
+        blockers.append("unsupported_browser_version_for_background_attach")
     if not extension_installed:
         blockers.append("playwright_extension_not_detected")
     elif not extension_background_supported:
@@ -629,7 +762,8 @@ def _reconnect(
         return {**status, "ok": False, "reused_existing_session": False}
 
     token, _ = _token_source(browser, profile)
-    assert token
+    if not token:
+        return {**status, "ok": False, "blockers": ["no_authorized_extension_token"]}
     browser_exe = _browser_exe(browser)
     before = _window_snapshot(browser_exe)
     env = _cli_env()
@@ -646,8 +780,15 @@ def _reconnect(
     proc = None
     try:
         for attempt in range(2):
+            current = _window_snapshot(browser_exe) if attempt else before
+            blocker = _background_attach_blocker(browser, profile, current)
+            if blocker or (attempt and _background_window_status(before, current) != "preserved"):
+                return {**status, "ok": False, "can_reconnect_in_background": False,
+                        "blockers": [blocker or "browser_window_changed_before_retry"],
+                        "background_window_status": _background_window_status(before, current)}
             proc = subprocess.run(
                 [node, str(CLI), "attach", target, f"--session={session}", "--no-tab-group"],
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
@@ -665,6 +806,7 @@ def _reconnect(
                 attached = _find_session(_cli_list(), session, browser, profile)
             except Exception:
                 attached = None
+                break  # An unknown registry state is not proof that a retry is safe.
             # Retry only a failed attach with no registered session. Never retry
             # when attach succeeded or may already have attached the profile.
             if proc.returncode == 0 or attached or attempt == 1:
@@ -672,15 +814,18 @@ def _reconnect(
     except subprocess.TimeoutExpired:
         after = _window_snapshot(browser_exe)
         foreground_check, caption_preserved = _foreground_result(before, after)
+        background_window_status = _background_window_status(before, after)
         return {
             **status,
             "ok": False,
             "error": "Playwright CLI attach timed out; output was suppressed",
             "foreground_check": foreground_check,
             "browser_active_caption_preserved": caption_preserved,
+            "background_window_status": background_window_status,
         }
     after = _window_snapshot(browser_exe)
     foreground_check, caption_preserved = _foreground_result(before, after)
+    background_window_status = _background_window_status(before, after)
     session_verified = bool(
         proc is not None
         and proc.returncode == 0
@@ -692,6 +837,7 @@ def _reconnect(
     )
     error = None
     fg_ok = (not strict_foreground) or (foreground_check != "changed" and foreground_check != "unavailable" and caption_preserved is not False)
+    window_ok = (not strict_foreground) or background_window_status != "changed"
     if proc.returncode != 0:
         error = f"Playwright CLI attach failed: {attach_diag}" if attach_diag else "Playwright CLI attach failed; output was suppressed"
     elif not session_verified:
@@ -702,14 +848,17 @@ def _reconnect(
         error = "Browser active window caption changed during attach"
     elif strict_foreground and foreground_check == "unavailable":
         error = "Foreground preservation could not be verified"
+    elif strict_foreground and background_window_status == "changed":
+        error = "Minimized browser window state changed during attach"
     return {
-        "ok": bool(session_verified and fg_ok),
+        "ok": bool(session_verified and fg_ok and window_ok),
         "reused_existing_session": False,
         "attach_return_code": proc.returncode,
         "session_verified": session_verified,
         "background_mode": True,
         "foreground_check": foreground_check,
         "browser_active_caption_preserved": caption_preserved,
+        "background_window_status": background_window_status,
         "browser": browser,
         "profile": profile,
         "session": session,
@@ -763,6 +912,10 @@ def _detach(
             return {"ok": True, "skipped": True, "skip_reason": "session_owner_changed", "detached": []}
     data = _cli_list()
     open_sessions = _open_browser_sessions(data, browser)
+    if owner_request_id is not None:
+        match = _find_session(data, session, browser, profile)
+        if match and (match.get("conflict") or not match.get("attached")):
+            return {"ok": False, "skipped": True, "error": "session_identity_changed", "detached": []}
     if detach_all:
         targets = [str(item["name"]) for item in open_sessions if item.get("name")]
     else:
@@ -790,6 +943,7 @@ def _detach(
             closed_blank_tabs += _close_blank_extension_tabs(name, node, env)
         proc = subprocess.run(
             [node, str(CLI), f"-s={name}", "detach"],
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,

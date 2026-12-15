@@ -29,6 +29,18 @@ def _version_tuple(value: str) -> tuple[int, ...]:
     return tuple(int(part) for part in value.split("."))
 
 
+def _executable_version(path: str) -> tuple[int, int, int, int]:
+    """Read the Windows file version resource, never an operator-supplied claim."""
+    try:
+        import win32api
+
+        info = win32api.GetFileVersionInfo(path, "\\")
+        ms, ls = info["FileVersionMS"], info["FileVersionLS"]
+        return (ms >> 16, ms & 0xFFFF, ls >> 16, ls & 0xFFFF)
+    except Exception as exc:
+        raise ValueError("could not read registered executable file version") from exc
+
+
 def validate_launch_target(entry: Mapping[str, Any], *, executable: str | None = None,
                            version: str | None = None) -> dict[str, Any]:
     """Validate registry rows; registration requires an explicitly audited route."""
@@ -50,8 +62,10 @@ def validate_launch_target(entry: Mapping[str, Any], *, executable: str | None =
         raise ValueError("route must be verified_background_switch or audited_min_no_active")
     if entry.get("verified") is not True:
         raise ValueError("target must be explicitly verified by an operator")
-    if route == "verified_background_switch" and not isinstance(entry.get("switch"), str):
-        raise ValueError("verified_background_switch requires an exact application switch")
+    if route == "verified_background_switch":
+        switch = entry.get("switch")
+        if not isinstance(switch, str) or not switch.strip() or "\x00" in switch:
+            raise ValueError("verified_background_switch requires a non-empty switch without NUL")
     if route == "audited_min_no_active" and entry.get("entrypoint_audited") is not True:
         raise ValueError("audited_min_no_active requires entrypoint_audited=true")
     if not isinstance(args, list) or any(not isinstance(arg, str) or "\x00" in arg for arg in args):
@@ -93,6 +107,13 @@ def launch_registered_target(app_id: str, *, directory: Path | None = None) -> d
     mandatory. Startup show state is defense in depth, not a generic guarantee.
     """
     entry = load_launch_target(app_id, directory)
+    basename = Path(entry["executable"]).name.casefold()
+    if basename in {"chrome.exe", "chrome_proxy.exe", "msedge.exe", "msedge_proxy.exe"}:
+        raise ValueError("Chrome and Edge must be started through their browser-specific background tools")
+    registered_version = _version_tuple(entry["version"])
+    actual_version = _executable_version(entry["executable"])
+    if registered_version + (0,) * (4 - len(registered_version)) != actual_version:
+        raise ValueError("registered executable file version does not match the current file")
     args = [entry["executable"], *entry["arguments"]]
     if entry["route"] == "verified_background_switch":
         args.append(entry["switch"])

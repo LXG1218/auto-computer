@@ -437,10 +437,15 @@ def mode_inspect(args, raw):
             return False
         return True
 
-    scanned, stopped = _walk_controls(walker, root, max_depth, visit)
     deep_fallback = False
-
     has_filter = bool(name_rx or auto_id_filter or ctype_filter)
+    # A targeted query otherwise walks the control tree and then repeats it via
+    # FindAll. Let UIA apply its native exact-property filters in the latter path.
+    if has_filter:
+        scanned, stopped = 0, False
+    else:
+        scanned, stopped = _walk_controls(walker, root, max_depth, visit)
+
     if has_filter or (max_depth == 8 and scanned <= 1):
         try:
             cond = _build_condition(raw, ctype_filter, auto_id_filter)
@@ -464,8 +469,20 @@ def mode_inspect(args, raw):
                     if len(controls) >= limit:
                         truncated_by_limit = True
                         break
+            elif has_filter:
+                # An empty native query can mean that this provider does not
+                # implement FindAll, so recover with the bounded walker.
+                scanned, stopped = _walk_controls(walker, root, max_depth, visit)
         except Exception:
-            pass
+            if has_filter:
+                # Older providers may not support FindAll consistently. Keep
+                # the former bounded walker as a compatibility fallback. A
+                # provider can fail after yielding elements, so discard every
+                # partial native result and its limit state before walking.
+                controls.clear()
+                truncated_by_limit = False
+                deep_fallback = False
+                scanned, stopped = _walk_controls(walker, root, max_depth, visit)
 
     extra_diag = {}
     if len(controls) == 0 and scanned <= 1:

@@ -3,9 +3,13 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 [![Platform: Windows](https://img.shields.io/badge/Platform-Windows%2010%2F11%20(x64%20%2F%20ARM64)-0078D4.svg)](#)
 
-**Auto Computer 让 AI 在 Windows 上替你跑完整个工作流程。** 把文件、表格、浏览器和桌面软件交给同一个 Agent。能在后台完成的步骤就后台跑，遇到必须使用鼠标或键盘的步骤才短暂借用前台，做完继续在后台处理。
+**Auto Computer 让 AI 在 Windows 上替你跑完整个工作流程。** 把文件、表格、浏览器和桌面软件交给同一个 Agent。默认在后台处理，确实需要鼠标时才短暂借用前台，完成后交回。
 
 支持 Codex、Antigravity 和兼容 stdio MCP 的客户端。安装器一起交付 Agent 操作指引、MCP 服务和命令行脚本。
+
+**v1.7.0 的后台规则**　公开网页用无头浏览器。已登录的网页优先复用授权连接，支持按按钮名称、输入框标签或可访问性树定位。同页后续操作可在 45 秒内复用连接并只返回变化。
+
+没有可核实的日常浏览器窗口时，不自动启动可见窗口。Edge 可能在重新连接时唤起窗口，因此只在目标配置唯一普通窗口已位于前台时新建连接。已连接的会话仍可在后台使用。独立登录空间需要单独授权，不能替代原标签中的草稿。
 
 ## 可以交给它的任务
 
@@ -67,6 +71,8 @@ cd auto-computer
 - 安装器末尾会运行环境自检，独立排障可以执行 `.\setup-auth.ps1 --check`。只有需要操作日常已登录的标签页时才需要配对扩展，已配对的浏览器可继续使用。
 
 ## 四个项目的应用场景对比
+
+以下保留原测试版本与条件，供查阅历史结果。新版的本地复测可在有 Git 历史的检出中运行 `python -B tests/benchmark_final.py --iterations 40` 和 `python -B tests/test_xlsx_final.py --benchmark`。
 
 **✓ 支持　△ 有条件或实验功能　× 项目公开入口未覆盖**
 

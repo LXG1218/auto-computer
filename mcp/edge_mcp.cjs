@@ -25,7 +25,7 @@ const DEFAULT_PROFILE_ROOT = process.env.AUTO_COMPUTER_PROFILE_ROOT || path.join
 const TOOLS = [
   {
     name: "daily_browser_run",
-    description: "Run actions on active daily Chrome/Edge tab; auto-detaches.",
+    description: "Background only. Actions use selector, role/name or label + optional scope. inspect format=aria, view_id→delta_base. Read locators: remember_as→binding.",
     inputSchema: {
       type: "object",
       properties: {
@@ -36,6 +36,9 @@ const TOOLS = [
         actions: { type: "array", items: { type: "object" } },
         read_summary: { type: "boolean" },
         fallback_to_kept: { type: "boolean" },
+        keep_session: { type: "boolean", description: "Keep a successful managed session for 45 seconds of idle time." },
+        continuation: { type: "string", description: "Single-use resume handle for the same URL, browser, and profile." },
+        delta_base: { type: "string", description: "Previous inspect view_id for a delta read." },
         total_timeout_ms: { type: "integer" },
       },
       required: ["url"],
@@ -488,6 +491,7 @@ class PipeCdpConnection {
 
 const pool = new Map();
 const pendingPool = new Map();
+const pendingPoolVisibility = new Map();
 
 function touchPoolEntry(key) {
   const entry = pool.get(key);
@@ -634,6 +638,9 @@ async function getCdp(profile = "auto", browser = "edge", visible = false, deadl
   const key = `${profile}:${browser}`;
   const existing = pool.get(key);
   if (existing && existing.cdp && !existing.cdp.closed) {
+    if (!visible && existing.visible) {
+      throw new BridgeError(`Refusing background access to the visible ${browser} ${profile} session. Use an isolated headless profile or explicitly request visible access.`);
+    }
     if (visible && !existing.visible) {
       await closePoolEntry(key);
     } else {
@@ -641,7 +648,13 @@ async function getCdp(profile = "auto", browser = "edge", visible = false, deadl
       return existing.cdp;
     }
   }
-  if (pendingPool.has(key)) return pendingPool.get(key);
+  if (pendingPool.has(key)) {
+    const pendingIsVisible = pendingPoolVisibility.get(key) === true;
+    if (pendingIsVisible !== Boolean(visible)) {
+      throw new BridgeError(`Refusing to reuse a ${pendingIsVisible ? "visible" : "headless"} ${browser} ${profile} session for a ${visible ? "visible" : "background"} request while startup is in progress.`);
+    }
+    return await pendingPool.get(key);
+  }
 
   const connectPromise = (async () => {
     const entry = await spawnPipeBrowser(profile, browser, visible, deadlineMs);
@@ -651,10 +664,12 @@ async function getCdp(profile = "auto", browser = "edge", visible = false, deadl
   })();
 
   pendingPool.set(key, connectPromise);
+  pendingPoolVisibility.set(key, Boolean(visible));
   try {
     return await connectPromise;
   } finally {
     pendingPool.delete(key);
+    pendingPoolVisibility.delete(key);
   }
 }
 
@@ -1098,6 +1113,46 @@ const ACTIONS_SCRIPT = async function (payload) {
 
 const BATCHABLE_READ_OPS = new Set(["read", "read_list", "read_hover_menu", "assert"]);
 
+function isSafeDailyFallback(response, args) {
+  if (!response || response.ok !== false || response.available !== false
+      || response.needs_readback === true || response.result_unknown === true
+      || response.action_started === true || response.background_window_status === "changed"
+      || response.reason === "cancelled" || response.reason === "timeout") return false;
+  if (["target_id", "session_id", "sessionId", "owner", "owner_id", "target", "tab"].some(
+    (key) => Object.prototype.hasOwnProperty.call(response, key))) return false;
+  if (args.fallback_to_kept !== true || args.keep_session === true || args.continuation !== undefined
+      || args.delta_base !== undefined || args.open_site !== true
+      || (args.profile || "Default") !== "Default") return false;
+
+  const actions = args.actions === undefined ? [] : args.actions;
+  if (!Array.isArray(actions)) return false;
+  for (const action of actions) {
+    if (!action || typeof action !== "object" || Array.isArray(action)) return false;
+    const op = action.op || action.action || action.type;
+    if (!["read", "read_list", "read_hover_menu", "assert", "wait", "wait_for"].includes(op)
+        || Object.prototype.hasOwnProperty.call(action, "binding")
+        || Object.prototype.hasOwnProperty.call(action, "remember_as")
+        || ["role", "name", "label", "scope", "within"].some((key) => Object.prototype.hasOwnProperty.call(action, key))) return false;
+    if (op === "read_list" && Object.prototype.hasOwnProperty.call(action, "selector")) return false;
+    const selectors = [action.selector, action.item_selector, ...(Array.isArray(action.hover_selectors) ? action.hover_selectors : []), ...(Array.isArray(action.rule_selectors) ? action.rule_selectors : [])].filter((value) => typeof value === "string");
+    if (selectors.some((selector) => /^(?:text|role|label|placeholder|testid)=/i.test(selector))) return false;
+  }
+
+  if (Array.isArray(response.blockers) && response.blockers.length) {
+    if (response.profile_verified !== false || response.action_started !== false || response.blockers.length !== 1) return false;
+    const blocker = response.blockers[0];
+    // Only an explicitly opted-in new site may use a separate, headless login.
+    // Never move a draft or write across profiles when a visible startup was blocked.
+    const silentNewSite = args.open_site === true && (args.profile || "Default") === "Default"
+      && response.background_only === true && response.reason === "daily_browser_attach_unavailable"
+      && ["no_existing_browser_window", "edge_background_attach_may_activate_window"].includes(blocker);
+    if (blocker !== "no_authorized_extension_token" && !silentNewSite) return false;
+    return true;
+  }
+  return response.reason === "daily_unavailable"
+    || (response.reason === undefined && typeof response.error === "string" && response.error.startsWith("Playwright CLI not found:"));
+}
+
 async function runActionsOnSession(c, sessionId, actions, opts = {}) {
   const deadlineMs = opts.deadlineMs ?? (Date.now() + 35000);
   const reqCtx = opts.reqCtx || null;
@@ -1511,7 +1566,7 @@ async function callTool(name, args, reqCtx = null) {
         needs_readback: Boolean(res && res.needs_readback),
         ...(res && res.result_unknown ? { result_unknown: true } : {}) };
     }
-    if (res && res.ok === false && args.fallback_to_kept === true && res.needs_readback !== true && res.available === false) {
+    if (isSafeDailyFallback(res, args)) {
       const keptBrowser = args.browser || "chrome";
       if (Date.now() >= overallDeadline) {
         return {
@@ -2171,7 +2226,7 @@ async function handle(req, reqCtx = null) {
   if (method === "notifications/initialized" || (typeof method === "string" && method.startsWith("notifications/"))) return null;
   if (method === "initialize") {
     const version = req.params && req.params.protocolVersion || "2024-11-05";
-    return { jsonrpc: "2.0", id, result: { protocolVersion: version, capabilities: { tools: { listChanged: false } }, serverInfo: { name: "antigravity-edge-bridge", version: "0.3.0" } } };
+    return { jsonrpc: "2.0", id, result: { protocolVersion: version, capabilities: { tools: { listChanged: false } }, serverInfo: { name: "antigravity-edge-bridge", version: "1.7.0" } } };
   }
   if (method === "ping") return { jsonrpc: "2.0", id, result: {} };
   if (method === "tools/list") return { jsonrpc: "2.0", id, result: { tools: TOOLS } };

@@ -120,10 +120,16 @@ function Merge-JsonServers([string]$Path, $Servers, [string]$BackupBase, [string
     $serverTable = if ($root.Contains('mcpServers')) { $root.mcpServers } else { [ordered]@{} }
     foreach ($name in $Servers.Keys) {
         $server = Convert-JsonValue $Servers[$name]
+        if ($serverTable.Contains($name) -and $serverTable[$name] -is [System.Collections.IDictionary]) {
+            $existingServer = $serverTable[$name]
+            foreach ($key in $existingServer.Keys) {
+                if (-not $server.Contains($key)) { $server[$key] = $existingServer[$key] }
+            }
+        }
         if ($serverTable.Contains($name) -and $serverTable[$name] -is [System.Collections.IDictionary] -and $serverTable[$name].env -is [System.Collections.IDictionary]) {
             $mergedEnv = [ordered]@{}
             foreach ($key in $serverTable[$name].env.Keys) { $mergedEnv[$key] = $serverTable[$name].env[$key] }
-            foreach ($key in $server.env.Keys) { $mergedEnv[$key] = $server.env[$key] }
+            foreach ($key in $Servers[$name].env.Keys) { $mergedEnv[$key] = $Servers[$name].env[$key] }
             $server.env = $mergedEnv
         }
         $serverTable[$name] = $server
@@ -235,6 +241,14 @@ if ($SkipNode) {
 } else { Write-Warning 'Node.js/npm not found; the Edge MCP will need Node.js. Desktop and skill CLI remain usable.' }
 
 Write-Host '[4/5] Updating runtime, skill, and MCP configuration...'
+$env:AUTO_COMPUTER_HOME = $HomeDir
+$env:AUTO_COMPUTER_PYTHON = $venvPy
+$env:AUTO_COMPUTER_NODE = $nodeExec
+$env:AUTO_COMPUTER_TOOLS_DIR = $toolsDir
+$preflightScript = Join-Path $skillSrc 'scripts\setup_auth.py'
+Write-Host '[4/5] Prechecking the selected Python environment before replacing installed files...'
+Invoke-Python @($venvPy) @('-X','utf8',$preflightScript,'--check')
+
 $mcpFiles = @('desktop_mcp.py', 'edge_mcp.cjs', 'foreground_guard.py', 'foreground_input.py', 'pointer_visual.py', 'pointer_particles.py', 'native_cursor_preview.py')
 foreach ($name in $mcpFiles) {
     $dst = Join-Path $mcpDir $name
@@ -242,15 +256,8 @@ foreach ($name in $mcpFiles) {
     Copy-Item -LiteralPath (Join-Path $repoRoot (Join-Path 'mcp' $name)) -Destination $dst -Force
 }
 Copy-TreePreservingExtras $skillSrc $skillDir (Join-Path $backupRoot 'runtime-skill')
-$env:AUTO_COMPUTER_HOME = $HomeDir
-$env:AUTO_COMPUTER_PYTHON = $venvPy
-$env:AUTO_COMPUTER_NODE = $nodeExec
-$env:AUTO_COMPUTER_TOOLS_DIR = $toolsDir
-if (-not $NoUserEnv) {
-    [Environment]::SetEnvironmentVariable('AUTO_COMPUTER_HOME', $HomeDir, 'User')
-}
-
 $runtimeState = [ordered]@{
+    version = '1.7.0'
     home = $HomeDir
     python = $venvPy
     tools = $toolsDir
@@ -274,10 +281,6 @@ try {
 } finally {
     $buildHasher.Dispose()
 }
-$runtimePath = Join-Path $HomeDir 'runtime.json'
-Save-ExistingFile $runtimePath $backupRoot 'runtime\runtime.json'
-[System.IO.File]::WriteAllText($runtimePath, (ConvertTo-McpJson $runtimeState), $utf8NoBom)
-
 foreach ($supportFile in @('setup-auth.ps1', 'pair-browser.cmd')) {
     $sourceFile = Join-Path $repoRoot $supportFile
     if (Test-Path -LiteralPath $sourceFile -PathType Leaf) {
@@ -319,10 +322,19 @@ Write-Host '[5/5] Checking installed Python environment...'
 $checkScript = Join-Path $skillDir 'scripts\setup_auth.py'
 Invoke-Python @($venvPy) @('-X','utf8',$checkScript,'--check')
 
+# Commit the runtime marker and persistent environment only after verification.
+# Their presence tells hosts that this installation completed successfully.
+$runtimePath = Join-Path $HomeDir 'runtime.json'
+Save-ExistingFile $runtimePath $backupRoot 'runtime\runtime.json'
+[System.IO.File]::WriteAllText($runtimePath, (ConvertTo-McpJson $runtimeState), $utf8NoBom)
+if (-not $NoUserEnv) {
+    [Environment]::SetEnvironmentVariable('AUTO_COMPUTER_HOME', $HomeDir, 'User')
+}
+
 Write-Host "`nInstall complete. Persistent machine dirs preserved (adapters, secrets, profiles, local-rules.md)."
 Write-Host "Standalone skill dir: $skillDir"
 Write-Host "Runtime build: $($runtimeState.build_id)"
 if (Test-Path -LiteralPath $backupRoot -PathType Container) { Write-Host "Upgrade backups: $backupRoot" }
-if ($Target -in @('all','codex')) { Write-Host 'Codex MCP registered via codex mcp add.' }
-if ($Target -in @('all','generic')) { Write-Host "Generic stdio MCP config: $(Join-Path $HomeDir 'mcp-config.json')" }
+if (-not $SkipMcpConfig -and $Target -in @('all','codex') -and ($Target -ne 'all' -or (Get-Command codex -ErrorAction SilentlyContinue))) { Write-Host 'Codex MCP registered via codex mcp add.' }
+if (-not $SkipMcpConfig -and $Target -in @('all','generic')) { Write-Host "Generic stdio MCP config: $(Join-Path $HomeDir 'mcp-config.json')" }
 Write-Host 'Note: Restart or reload your host MCP session (Antigravity / Codex) so updated MCP tool schemas take effect.'

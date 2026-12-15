@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import codecs
 import fnmatch
 import json
 import os
@@ -15,15 +16,55 @@ from typing import Any
 from _common import configure_utf8_stdio, emit_json, parse_json_arg
 
 
+_TEXT_PROBE_BYTES = 2_000_000
+_TEXT_CHUNK_BYTES = 64 * 1024
+
+
+def _detect_text_encoding(data: bytes) -> str:
+    for enc in ("utf-8-sig", "utf-8", "gb18030", "gbk", "utf-16", "latin-1"):
+        try:
+            data.decode(enc)
+            return enc
+        except UnicodeDecodeError:
+            continue
+    return "utf-8"
+
+
 def _read_text_safe(path: Path, max_bytes: int = 2_000_000) -> str:
     with path.open("rb") as fh:
         data = fh.read(max(1, int(max_bytes)))
-    for enc in ("utf-8-sig", "utf-8", "gb18030", "gbk", "utf-16", "latin-1"):
-        try:
-            return data.decode(enc)
-        except UnicodeDecodeError:
-            continue
-    return data.decode("utf-8", errors="replace")
+    return data.decode(_detect_text_encoding(data))
+
+
+def _contains_text(path: Path, needle: str) -> bool:
+    """Search a whole file with bounded memory and incremental decoding."""
+    if needle == "":
+        return True
+    with path.open("rb") as fh:
+        bom = fh.read(3)
+        # A prefix can be entirely ASCII, or end halfway through a character.
+        # Fall back on actual decoding errors instead of guessing from a prefix.
+        utf16 = "utf-16-le" if os.sys.byteorder == "little" else "utf-16-be"
+        encodings = ("utf-8-sig", "gb18030", "gbk", utf16, "latin-1")
+        if bom.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
+            encodings = ("utf-16", "latin-1")
+        keep = max(0, len(needle) - 1)
+        for encoding in encodings:
+            fh.seek(0)
+            decoder = codecs.getincrementaldecoder(encoding)()
+            overlap = ""
+            try:
+                while True:
+                    chunk = fh.read(_TEXT_CHUNK_BYTES)
+                    text = overlap + decoder.decode(chunk, final=not chunk)
+                    if needle in text:
+                        return True
+                    if not chunk:
+                        return False
+                    overlap = text[-keep:] if keep else ""
+            except UnicodeDecodeError:
+                continue
+    return False
 
 
 def find_files(
@@ -63,8 +104,7 @@ def find_files(
             if rx and not rx.search(name):
                 continue
             if contains is not None:
-                text = _read_text_safe(entry)
-                if contains not in text:
+                if not _contains_text(entry, contains):
                     continue
             st = entry.stat()
             results.append(

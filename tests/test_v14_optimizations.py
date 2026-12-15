@@ -254,10 +254,17 @@ class V14OptimizationsTests(unittest.TestCase):
         thread.start()
         try:
             with tempfile.TemporaryDirectory() as tmp:
+                helper = Path(tmp) / "browser_task.py"
+                helper.write_text(
+                    "import json,sys\njson.load(sys.stdin)\n"
+                    "print(json.dumps({'ok':False,'available':False,'reason':'daily_unavailable'}))\n",
+                    encoding="utf-8",
+                )
                 env = os.environ.copy()
                 env["AUTO_COMPUTER_HOME"] = tmp
                 env["AUTO_COMPUTER_PROFILE_ROOT"] = str(Path(tmp) / "profiles")
                 env["AUTO_COMPUTER_PYTHON"] = sys.executable
+                env["AUTO_COMPUTER_DAILY_HELPER"] = str(helper)
                 env["AUTO_COMPUTER_BROWSER_IDLE_MS"] = "900"
                 reqs = [
                     {
@@ -269,7 +276,8 @@ class V14OptimizationsTests(unittest.TestCase):
                             "arguments": {
                                 "url": f"http://127.0.0.1:{port}/",
                                 "browser": "edge",
-                                "profile": "NonExistentDailyProfileForTest_XYZ",
+                                "profile": "Default",
+                                "open_site": True,
                                 "actions": [{"op": "read", "selector": "#status"}],
                                 "fallback_to_kept": True,
                             },
@@ -450,68 +458,42 @@ class V14OptimizationsTests(unittest.TestCase):
         self.assertIn("allow_foreground=true", str(ctx.exception))
         self.assertNotIn("foreground_desktop", str(ctx.exception))
 
-    def test_headless_open_and_run_does_not_close_existing_visible_kept_window(self):
-        server = HTTPServer(("127.0.0.1", 0), _FakeOcrHandler)
-        port = server.server_port
-        threading.Thread(target=server.serve_forever, daemon=True).start()
-        try:
-            with tempfile.TemporaryDirectory() as tmp:
-                env = os.environ.copy()
-                env["AUTO_COMPUTER_HOME"] = tmp
-                env["AUTO_COMPUTER_PROFILE_ROOT"] = str(Path(tmp) / "profiles")
-                env["AUTO_COMPUTER_PYTHON"] = sys.executable
-                reqs = [
-                    {
-                        "jsonrpc": "2.0",
-                        "id": 1,
-                        "method": "tools/call",
-                        "params": {
-                            "name": "open_tab",
-                            "arguments": {"url": f"http://127.0.0.1:{port}/", "browser": "edge", "profile": "kept", "visible": True},
-                        },
-                    },
-                    {
-                        "jsonrpc": "2.0",
-                        "id": 2,
-                        "method": "tools/call",
-                        "params": {
-                            "name": "open_and_run",
-                            "arguments": {
-                                "url": f"http://127.0.0.1:{port}/",
-                                "browser": "edge",
-                                "profile": "kept",
-                                "visible": False,
-                                "close_after": True,
-                                "actions": [{"op": "read", "selector": "#status"}],
-                            },
-                        },
-                    },
-                    {
-                        "jsonrpc": "2.0",
-                        "id": 3,
-                        "method": "tools/call",
-                        "params": {"name": "stop_auto_browser", "arguments": {"browser": "edge", "profile": "kept"}},
-                    },
-                ]
-                proc = subprocess.run(
-                    ["node", str(MCP_DIR / "edge_mcp.cjs")],
-                    input="\n".join(json.dumps(r) for r in reqs) + "\n",
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    timeout=45,
-                    env=env,
-                )
-                self.assertEqual(0, proc.returncode, msg=proc.stderr or proc.stdout)
-                responses = {obj["id"]: obj for obj in (json.loads(line) for line in proc.stdout.splitlines() if line.strip())}
-                self.assertTrue(responses[1]["result"]["structuredContent"]["ok"])
-                res2 = responses[2]["result"]["structuredContent"]
-                self.assertTrue(res2["ok"], msg=res2)
-                self.assertFalse(bool(res2.get("browser_closed")))
-                self.assertEqual(["kept:edge"], responses[3]["result"]["structuredContent"]["stopped"])
-        finally:
-            server.shutdown()
-            server.server_close()
+    def test_background_request_rejects_existing_or_starting_visible_kept_session(self):
+        harness = r'''
+const fs = require("node:fs");
+const vm = require("node:vm");
+const source = fs.readFileSync(process.argv[1], "utf8") + "\nglobalThis.__hooks={getCdp,pool,pendingPool,pendingPoolVisibility};";
+const input = { on() { return this; } };
+const context = {
+  require(name) { return name === "node:readline" ? { createInterface: () => input } : require(name); },
+  process: { env: {}, platform: "win32", pid: 17, stdin: {}, stdout: { write() {} }, on() {} },
+  console, Buffer, URL, setTimeout, clearTimeout, setInterval, clearInterval, performance,
+};
+vm.runInNewContext(source, context, { filename: "edge_mcp.cjs" });
+(async () => {
+  const h = context.__hooks;
+  const visible = { cdp: { closed: false }, visible: true, marker: "kept-open" };
+  h.pool.set("kept:edge", visible);
+  let rejected = false;
+  try { await h.getCdp("kept", "edge", false); } catch (e) { rejected = /Refusing background access/.test(e.message); }
+  if (!rejected || h.pool.get("kept:edge") !== visible) throw new Error("existing visible session was not safely preserved");
+  h.pool.delete("kept:edge");
+  h.pendingPool.set("kept:edge", Promise.resolve({ closed: false }));
+  h.pendingPoolVisibility.set("kept:edge", true);
+  rejected = false;
+  try { await h.getCdp("kept", "edge", false); } catch (e) { rejected = /visible.*startup/.test(e.message); }
+  if (!rejected) throw new Error("background request joined visible startup");
+  h.pendingPoolVisibility.set("kept:edge", false);
+  rejected = false;
+  try { await h.getCdp("kept", "edge", true); } catch (e) { rejected = /headless.*startup/.test(e.message); }
+  if (!rejected) throw new Error("visible request joined headless startup");
+})().catch((error) => { console.error(error); process.exitCode = 1; });
+'''
+        proc = subprocess.run(
+            ["node", "-e", harness, str(MCP_DIR / "edge_mcp.cjs")],
+            capture_output=True, text=True, encoding="utf-8", timeout=10,
+        )
+        self.assertEqual(0, proc.returncode, msg=proc.stderr or proc.stdout)
 
     def test_concurrent_auto_profile_instances_do_not_collide(self):
         server = HTTPServer(("127.0.0.1", 0), _FakeOcrHandler)
@@ -668,13 +650,13 @@ class V14OptimizationsTests(unittest.TestCase):
                     "id": 1,
                     "method": "tools/call",
                     "params": {
-                        "name": "daily_browser_run",
+                        "name": "open_and_run",
                         "arguments": {
                             "url": f"http://127.0.0.1:{port}/order",
                             "browser": "edge",
-                            "profile": "NonExistentDailyProfileForTest_XYZ",
+                            "profile": "kept",
+                            "_expected_url": f"http://127.0.0.1:{port}/order",
                             "actions": [{"op": "click", "selector": "#submit"}],
-                            "fallback_to_kept": True,
                         },
                     },
                 }
@@ -1000,13 +982,13 @@ class V14OptimizationsTests(unittest.TestCase):
                     "id": 1,
                     "method": "tools/call",
                     "params": {
-                        "name": "daily_browser_run",
+                        "name": "open_and_run",
                         "arguments": {
                             "url": f"http://127.0.0.1:{port}/order?account=A",
                             "browser": "edge",
-                            "profile": "NonExistentDailyProfileForTest_XYZ",
+                            "profile": "kept",
+                            "_expected_url": f"http://127.0.0.1:{port}/order?account=A",
                             "actions": [{"op": "click", "selector": "#submit"}],
-                            "fallback_to_kept": True,
                         },
                     },
                 }
@@ -1334,16 +1316,16 @@ class V14OptimizationsTests(unittest.TestCase):
                     "id": 1,
                     "method": "tools/call",
                     "params": {
-                        "name": "daily_browser_run",
+                        "name": "open_and_run",
                         "arguments": {
                             "url": f"http://127.0.0.1:{port}/order?account=A",
                             "browser": "edge",
-                            "profile": "NonExistentDailyProfileForTest_XYZ",
+                            "profile": "kept",
+                            "_expected_url": f"http://127.0.0.1:{port}/order?account=A",
                             "actions": [
                                 {"op": "click", "selector": "#switch"},
                                 {"op": "click", "selector": "#submit"},
                             ],
-                            "fallback_to_kept": True,
                         },
                     },
                 }
@@ -1676,6 +1658,8 @@ class V14OptimizationsTests(unittest.TestCase):
                                 "url": f"http://127.0.0.1:{port}/",
                                 "browser": "edge",
                                 "fallback_to_kept": True,
+                                "profile": "Default",
+                                "open_site": True,
                                 "total_timeout_ms": 1000,
                                 "actions": [
                                     {"op": "wait", "ms": 600},
@@ -1703,6 +1687,19 @@ class V14OptimizationsTests(unittest.TestCase):
 
         class _OrderHandler(BaseHTTPRequestHandler):
             def do_GET(self):
+                if self.path == "/":
+                    click_order.append("read-page")
+                    body = (
+                        "<!doctype html><html><head><title>OrderTest</title></head>"
+                        "<body><button id='first' onclick=\"fetch('/hit/first')\">First</button>"
+                        "<button id='second'>Second</button></body></html>"
+                    ).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/html; charset=utf-8")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
                 if self.path == "/hit/first":
                     click_order.append("first")
                     self.send_response(200)
@@ -1717,7 +1714,7 @@ class V14OptimizationsTests(unittest.TestCase):
                     "<!doctype html><html><head><title>OrderTest</title></head>"
                     "<body>"
                     "<button id='first' onclick=\"fetch('/hit/first')\">First</button>"
-                    "<button id='second' onclick=\"fetch('/hit/second')\">Second</button>"
+                    "<button id='second'>Second</button>"
                     "</body></html>"
                 ).encode("utf-8")
                 self.send_response(200)
@@ -1768,6 +1765,7 @@ class V14OptimizationsTests(unittest.TestCase):
                                 "url": f"http://127.0.0.1:{port}/",
                                 "browser": "edge",
                                 "profile": "kept",
+                                "close_after": False,
                                 "actions": [
                                     {"op": "wait", "ms": 700},
                                     {"op": "click", "selector": "#first"},
@@ -1787,7 +1785,9 @@ class V14OptimizationsTests(unittest.TestCase):
                                 "url": f"http://127.0.0.1:{port}/",
                                 "browser": "edge",
                                 "fallback_to_kept": True,
-                                "actions": [{"op": "click", "selector": "#second"}],
+                                "profile": "Default",
+                                "open_site": True,
+                                "actions": [{"op": "read", "selector": "#second"}],
                             },
                         },
                     }) + "\n")
@@ -1798,7 +1798,8 @@ class V14OptimizationsTests(unittest.TestCase):
                     self.assertTrue(resps[1]["ok"], msg=resps[1])
                     self.assertTrue(resps[2]["ok"], msg=resps[2])
                     self.assertEqual("kept", resps[2].get("fallback_used"))
-                    self.assertEqual(["first", "second"], click_order)
+                    self.assertEqual(["read-page", "first", "read-page"], click_order)
+                    self.assertEqual("Second", resps[2]["steps"][0]["text"])
                 finally:
                     if proc.stdin:
                         proc.stdin.close()
@@ -2013,8 +2014,10 @@ class V14OptimizationsTests(unittest.TestCase):
                                 "url": f"http://127.0.0.1:{port}/page",
                                 "browser": "edge",
                                 "fallback_to_kept": True,
+                                "profile": "Default",
+                                "open_site": True,
                                 "total_timeout_ms": 550,
-                                "actions": [{"op": "click", "selector": "#second"}],
+                                "actions": [{"op": "read", "selector": "#second"}],
                             },
                         },
                     }) + "\n")

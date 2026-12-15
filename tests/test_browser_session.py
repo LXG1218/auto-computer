@@ -13,6 +13,69 @@ import browser_session as session
 
 
 class BrowserSessionProfileTests(unittest.TestCase):
+    @unittest.skipUnless(os.name == "nt", "window enumeration uses the Windows API")
+    def test_window_snapshot_records_minimized_state_for_every_edge_window(self):
+        user32 = mock.Mock()
+        kernel32 = mock.Mock()
+        value_of = lambda item: item.value if getattr(item, "value", None) is not None else int(item)
+        user32.GetForegroundWindow.return_value = 200
+        user32.GetWindowThreadProcessId.side_effect = lambda hwnd, pid: setattr(
+            pid._obj, "value", 55 if value_of(hwnd) == 200 else 7,
+        ) or 1
+        user32.GetWindowTextLengthW.return_value = 0
+        user32.GetWindowTextW.return_value = 0
+        user32.IsWindowVisible.return_value = True
+        user32.IsIconic.side_effect = lambda hwnd: value_of(hwnd) == 101
+        kernel32.OpenProcess.side_effect = lambda access, inherit, pid: int(pid) + 1000
+        kernel32.QueryFullProcessImageNameW.side_effect = lambda handle, flags, buffer, capacity: (
+            setattr(buffer, "value", "C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe" if value_of(handle) == 1007 else "C:\\Windows\\explorer.exe") or True
+        )
+        kernel32.CloseHandle.return_value = True
+
+        def enum_windows(callback, _lparam):
+            callback(100, 0)
+            callback(101, 0)
+            return True
+
+        user32.EnumWindows.side_effect = enum_windows
+        with mock.patch.object(session.ctypes, "WinDLL", side_effect=[user32, kernel32]):
+            snapshot = session._window_snapshot("msedge.exe")
+        self.assertEqual([
+            {"hwnd": 100, "is_minimized": False},
+            {"hwnd": 101, "is_minimized": True},
+        ], snapshot["browser_windows"])
+
+    def test_background_window_status_covers_initial_and_new_minimized_windows(self):
+        before = {"browser_windows": [
+            {"hwnd": 101, "is_minimized": True},
+            {"hwnd": 102, "is_minimized": True},
+        ]}
+        preserved = {"browser_windows": [
+            {"hwnd": 101, "is_minimized": True},
+            {"hwnd": 102, "is_minimized": True},
+            {"hwnd": 103, "is_minimized": True},
+        ]}
+        self.assertEqual("preserved", session._background_window_status(before, preserved))
+        self.assertEqual("changed", session._background_window_status(before, {
+            "browser_windows": [
+                {"hwnd": 101, "is_minimized": False},
+                {"hwnd": 102, "is_minimized": True},
+            ],
+        }))
+        self.assertEqual("changed", session._background_window_status(before, {
+            "browser_windows": [
+                {"hwnd": 101, "is_minimized": True},
+                {"hwnd": 102, "is_minimized": True},
+                {"hwnd": 103, "is_minimized": False},
+            ],
+        }))
+        self.assertEqual("changed", session._background_window_status(before, {
+            "browser_windows": [{"hwnd": 102, "is_minimized": True}],
+        }))
+        self.assertEqual("unavailable", session._background_window_status(
+            {"browser_windows": [{"hwnd": 101, "is_minimized": False}]}, preserved,
+        ))
+
     def _data(self, item):
         return {"browsers": [item]}
 
@@ -68,19 +131,20 @@ class BrowserSessionProfileTests(unittest.TestCase):
             with mock.patch.object(session, "_profile_root", return_value=profile_dir):
                 self.assertEqual("0.6.0", session._extension_version("edge", "Default"))
 
-    def test_status_supports_both_edge_and_older_chrome_versions(self):
+    def test_status_blocks_new_attach_for_browsers_without_native_background(self):
         for browser, ver in (("edge", (157, 0, 4341, 42)), ("chrome", (150, 0, 0, 1))):
             with (
                 mock.patch.object(session, "_browser_exe", return_value="dummy.exe"),
                 mock.patch.object(session, "_cli_list", return_value={"browsers": []}),
                 mock.patch.object(session, "_browser_version", return_value=ver),
-                mock.patch.object(session, "_is_running", return_value=True),
+                mock.patch.object(session, "_window_snapshot", return_value={"foreground_hwnd":100, "browser_windows":[{"hwnd":100,"is_minimized":False}]}),
+                mock.patch.object(session, "_profile_window_ids", return_value={100}),
                 mock.patch.object(session, "_token_source", return_value=("A" * 43, "dpapi_file")),
                 mock.patch.object(session, "_extension_version", return_value="0.6.0"),
             ):
                 res = session._status(browser, "Default", session._default_session(browser, "Default"))
-                self.assertTrue(res["can_reconnect_in_background"], msg=res)
-                self.assertEqual([], res["blockers"])
+                self.assertFalse(res["can_reconnect_in_background"], msg=res)
+                self.assertEqual(["unsupported_browser_version_for_background_attach"], res["blockers"])
                 self.assertFalse(res["supports_native_background_flag"])
 
     def test_reconnect_retries_one_failed_attach_only_when_session_is_absent(self):
@@ -92,7 +156,8 @@ class BrowserSessionProfileTests(unittest.TestCase):
         with (
             mock.patch.object(session, "_token_source", return_value=("A" * 43, "dpapi_file")),
             mock.patch.object(session, "_browser_exe", return_value="msedge.exe"),
-            mock.patch.object(session, "_window_snapshot", return_value=None),
+            mock.patch.object(session, "_window_snapshot", return_value={"foreground_hwnd":100, "browser_windows":[{"hwnd":100,"is_minimized":False}]}),
+            mock.patch.object(session, "_profile_window_ids", return_value={100}),
             mock.patch.object(session, "_cli_list", side_effect=[{"browsers": []}, open_data]),
             mock.patch.object(session.subprocess, "run", side_effect=[
                 mock.Mock(returncode=1, stderr="temporary attach error", stdout=""),
@@ -103,6 +168,54 @@ class BrowserSessionProfileTests(unittest.TestCase):
         self.assertTrue(result["ok"], result)
         self.assertEqual(2, result["attach_attempts"])
         self.assertEqual(2, run.call_count)
+
+    def test_only_verified_windows_can_open_a_background_connection(self):
+        snapshot = {"foreground_hwnd": 77, "browser_windows": [{"hwnd": 100, "is_minimized": True}]}
+        for browser, before, matches, reason in (
+            ("chrome", None, set(), "no_existing_browser_window"),
+            ("edge", {"browser_windows":[]}, set(), "no_existing_browser_window"),
+            ("chrome", snapshot, set(), "no_verified_profile_window"),
+            ("edge", snapshot, {100}, "edge_background_attach_may_activate_window"),
+            ("edge", {**snapshot,"foreground_hwnd":100}, {100,101}, "edge_background_attach_may_activate_window"),
+        ):
+            with self.subTest(browser=browser, reason=reason), (
+                mock.patch.object(session, "_token_source", return_value=("A"*43,"dpapi_file"))
+            ), mock.patch.object(session, "_browser_exe", return_value="dummy.exe"), mock.patch.object(
+                session, "_window_snapshot", return_value=before
+            ), mock.patch.object(session, "_profile_window_ids", return_value=matches), mock.patch.object(
+                session.subprocess, "run"
+            ) as run:
+                res = session._reconnect(browser, "Default", "example",
+                    status={"session_reusable": False, "can_reconnect_in_background": True})
+                self.assertFalse(res["ok"])
+                self.assertEqual([reason], res["blockers"])
+                run.assert_not_called()
+        with mock.patch.object(session, "_profile_window_ids", return_value={100}):
+            self.assertIsNone(session._background_attach_blocker("chrome", "Default", snapshot))
+
+    def test_failed_attach_cannot_launch_after_last_window_closes(self):
+        before = {"foreground_hwnd":77,"browser_windows":[{"hwnd":100,"is_minimized":True}]}
+        with (
+            mock.patch.object(session, "_token_source", return_value=("A"*43,"dpapi_file")),
+            mock.patch.object(session, "_browser_exe", return_value="chrome.exe"),
+            mock.patch.object(session, "_window_snapshot", side_effect=[before, {"browser_windows":[]}]),
+            mock.patch.object(session, "_profile_window_ids", return_value={100}),
+            mock.patch.object(session, "_cli_list", return_value={"browsers":[]}),
+            mock.patch.object(session.subprocess, "run", return_value=mock.Mock(returncode=1,stderr="failed",stdout="")) as run,
+        ):
+            res = session._reconnect("chrome", "Default", "example",
+                status={"session_reusable":False,"can_reconnect_in_background":True})
+            self.assertEqual(["no_existing_browser_window"], res["blockers"])
+            run.assert_called_once()
+
+    def test_browser_foreground_acquisition_and_new_window_without_minimized_baseline(self):
+        before = {"foreground_hwnd":77,"browser_windows":[{"hwnd":100,"is_minimized":False}]}
+        for after in (
+            {**before,"foreground_hwnd":100,"foreground_is_browser":True},
+            {**before,"browser_windows":before["browser_windows"]+[{"hwnd":101,"is_minimized":False}]},
+        ):
+            self.assertEqual("changed", session._background_window_status(before,after))
+        self.assertEqual("preserved", session._background_window_status(before,{**before,"foreground_hwnd":78}))
 
     def test_cli_env_injects_ipv4first(self):
         with mock.patch.dict(os.environ, {"NODE_OPTIONS": "--max-old-space-size=512"}, clear=False):
@@ -300,6 +413,7 @@ class BrowserSessionProfileTests(unittest.TestCase):
                 mock.patch.object(session, "_token_source", return_value=("A" * 43, "dpapi_file")),
                 mock.patch.object(session, "_browser_exe", return_value="msedge.exe"),
                 mock.patch.object(session, "_window_snapshot", side_effect=[before, after]),
+                mock.patch.object(session, "_background_attach_blocker", return_value=None),
                 mock.patch.object(session, "_cli_list", return_value=open_data),
                 mock.patch.object(session.subprocess, "run", return_value=mock.Mock(returncode=0, stderr="", stdout="")),
             ):
@@ -314,6 +428,36 @@ class BrowserSessionProfileTests(unittest.TestCase):
         result = reconnect(app_before, browser_after)
         self.assertFalse(result["ok"])
         self.assertIn("Foreground window changed", result["error"])
+
+    def test_strict_reconnect_rejects_minimized_edge_restore_behind_another_app(self):
+        browser = "edge"
+        profile = "Default"
+        name = session._default_session(browser, profile)
+        status = {"session_reusable": False, "can_reconnect_in_background": True}
+        open_data = {"browsers": [{
+            "name": name, "browserType": "msedge", "status": "open",
+            "attached": True, "compatible": True,
+        }]}
+        before = {
+            "foreground_hwnd": 200, "foreground_is_browser": False, "target_caption": None,
+            "browser_windows": [{"hwnd": 100, "is_minimized": True}],
+        }
+        after = {
+            "foreground_hwnd": 200, "foreground_is_browser": False, "target_caption": None,
+            "browser_windows": [{"hwnd": 100, "is_minimized": False}],
+        }
+        with (
+            mock.patch.object(session, "_token_source", return_value=("A" * 43, "dpapi_file")),
+            mock.patch.object(session, "_browser_exe", return_value="msedge.exe"),
+            mock.patch.object(session, "_window_snapshot", side_effect=[before, after]),
+            mock.patch.object(session, "_background_attach_blocker", return_value=None),
+            mock.patch.object(session, "_cli_list", return_value=open_data),
+            mock.patch.object(session.subprocess, "run", return_value=mock.Mock(returncode=0, stderr="", stdout="")),
+        ):
+            result = session._reconnect(browser, profile, name, strict_foreground=True, status=status)
+        self.assertFalse(result["ok"])
+        self.assertEqual("changed", result["background_window_status"])
+        self.assertIn("Minimized browser window state changed", result["error"])
 
     @unittest.skipUnless(os.name == "nt", "cross-process profile mutex uses Windows named mutexes")
     def test_independent_helpers_serialize_profile_and_stale_cleanup_skips(self):

@@ -10,6 +10,14 @@ import browser_task
 
 
 class BrowserTaskTests(unittest.TestCase):
+    def setUp(self):
+        self._browser_exe = mock.patch.object(browser_task.sessions, "_browser_exe", return_value="test-browser.exe")
+        self._window_snapshot = mock.patch.object(browser_task.sessions, "_window_snapshot", return_value=None)
+        self._browser_exe.start()
+        self._window_snapshot.start()
+        self.addCleanup(self._window_snapshot.stop)
+        self.addCleanup(self._browser_exe.stop)
+
     def test_run_code_is_fixed_and_payload_is_json_encoded(self):
         code = browser_task._task_code("https://shop.example/a", [{"op": "fill", "selector": "input[name=q]", "value": "x'; throw 1; //"}], False)
         self.assertIn("async page =>", code)
@@ -97,7 +105,7 @@ const makePage = (initial) => {
             mock.patch.object(browser_task, "_command", return_value='{"ok":true,"available":true,"verified_url":"https://shop.example/orders","steps":[{"op":"read","text":"ok"}]}') as command,
         ):
             result = browser_task.run_task({
-                "url": "https://shop.example/orders", "open_site": True,
+                "browser": "edge", "url": "https://shop.example/orders", "open_site": True,
                 "actions": [{"op": "read", "selector": "#status"}], "read_summary": False,
             })
         self.assertTrue(result["ok"], result)
@@ -193,7 +201,7 @@ fn(page).then(res => process.stdout.write(JSON.stringify({ res, readinessTimeout
         self.assertEqual("target_page_not_ready", result["res"]["reason"])
         self.assertEqual([], result["res"]["steps"])
 
-    def test_attach_failure_returns_same_profile_safe_handoff(self):
+    def test_attach_failure_never_requests_foreground_recovery(self):
         with (
             mock.patch.object(browser_task, "_cli_version", return_value=(0, 1, 25)),
             mock.patch.object(browser_task.sessions, "_status", return_value={"can_reconnect_in_background": True, "supports_native_background_flag": True, "blockers": []}),
@@ -203,12 +211,75 @@ fn(page).then(res => process.stdout.write(JSON.stringify({ res, readinessTimeout
         ):
             result = browser_task.run_task({"browser": "edge", "profile": "Profile 2", "url": "https://shop.example/orders", "actions": [{"op": "click", "selector": "#submit"}]})
         command.assert_not_called()
-        handoff = result["foreground_handoff_required"]
-        self.assertTrue(handoff["preserve_original_tab_and_draft"])
-        self.assertTrue(handoff["safe_to_retry_after_foreground_attach"])
-        self.assertEqual("Profile 2", handoff["fallback"]["profile"])
+        self.assertNotIn("foreground_handoff_required", result)
+        self.assertTrue(result["background_only"])
+        self.assertFalse(result["action_started"])
+        self.assertEqual("Profile 2", result["profile"])
 
-    def test_open_site_failure_returns_handoff_without_running_actions(self):
+    def test_minimized_window_change_after_navigation_stops_before_write_without_handoff(self):
+        minimized = {"browser_windows": [{"hwnd": 100, "is_minimized": True}]}
+        restored = {"browser_windows": [{"hwnd": 100, "is_minimized": False}]}
+        with (
+            mock.patch.object(browser_task, "_cli_version", return_value=(0, 1, 25)),
+            mock.patch.object(browser_task.sessions, "_status", return_value={"can_reconnect_in_background": True, "supports_native_background_flag": True, "blockers": []}),
+            mock.patch.object(browser_task.sessions, "_reconnect", return_value={"ok": True, "session_verified": True}),
+            mock.patch.object(browser_task.sessions, "_window_snapshot", side_effect=[minimized, minimized, restored, restored]),
+            mock.patch.object(browser_task.sessions, "_detach", return_value={"ok": True}),
+            mock.patch.object(browser_task, "_command", return_value='{"ok":true,"available":true,"verified_url":"https://shop.example/orders","steps":[]}') as command,
+        ):
+            result = browser_task.run_task({
+                "browser": "edge", "url": "https://shop.example/orders", "open_site": True,
+                "actions": [{"op": "fill", "selector": "#quantity", "value": "2"}], "read_summary": False,
+            })
+        command.assert_called_once()
+        self.assertFalse(result["ok"])
+        self.assertEqual("background_window_state_changed_before_actions", result["reason"])
+        self.assertFalse(result["action_started"])
+        self.assertEqual("changed", result["background_window_status"])
+        self.assertNotIn("foreground_handoff_required", result)
+
+    def test_post_write_window_change_preserves_result_and_does_not_replay(self):
+        minimized = {"browser_windows": [{"hwnd": 100, "is_minimized": True}]}
+        restored = {"browser_windows": [{"hwnd": 100, "is_minimized": False}]}
+        with (
+            mock.patch.object(browser_task, "_cli_version", return_value=(0, 1, 25)),
+            mock.patch.object(browser_task.sessions, "_status", return_value={"can_reconnect_in_background": True, "supports_native_background_flag": True, "blockers": []}),
+            mock.patch.object(browser_task.sessions, "_reconnect", return_value={"ok": True, "session_verified": True}),
+            mock.patch.object(browser_task.sessions, "_window_snapshot", side_effect=[minimized, minimized, minimized, restored, restored]),
+            mock.patch.object(browser_task.sessions, "_detach", return_value={"ok": True}),
+            mock.patch.object(browser_task, "_command", return_value='{"ok":true,"available":true,"verified_url":"https://shop.example/orders","steps":[{"op":"fill","ok":true,"value":"2"}]}') as command,
+        ):
+            result = browser_task.run_task({
+                "browser": "edge", "url": "https://shop.example/orders",
+                "actions": [{"op": "fill", "selector": "#quantity", "value": "2"}], "read_summary": False,
+            })
+        command.assert_called_once()
+        self.assertTrue(result["ok"], result)
+        self.assertEqual("2", result["steps"][0]["value"])
+        self.assertEqual("changed", result["background_window_status"])
+        self.assertTrue(result["detached"])
+
+    def test_detach_window_change_does_not_offer_foreground_recovery(self):
+        minimized = {"browser_windows": [{"hwnd": 100, "is_minimized": True}]}
+        restored = {"browser_windows": [{"hwnd": 100, "is_minimized": False}]}
+        with (
+            mock.patch.object(browser_task, "_cli_version", return_value=(0, 1, 25)),
+            mock.patch.object(browser_task.sessions, "_status", return_value={"can_reconnect_in_background": True, "supports_native_background_flag": True, "blockers": []}),
+            mock.patch.object(browser_task.sessions, "_reconnect", return_value={"ok": True, "session_verified": True}),
+            mock.patch.object(browser_task.sessions, "_window_snapshot", side_effect=[minimized, minimized, minimized, restored]),
+            mock.patch.object(browser_task.sessions, "_detach", return_value={"ok": True}),
+            mock.patch.object(browser_task, "_command", return_value='{"ok":false,"available":false,"reason":"open_site_navigation_failed","steps":[]}') as command,
+        ):
+            result = browser_task.run_task({
+                "browser": "edge", "url": "https://shop.example/orders", "open_site": True,
+                "actions": [{"op": "fill", "selector": "#quantity", "value": "2"}], "read_summary": False,
+            })
+        command.assert_called_once()
+        self.assertEqual("open_site_navigation_failed", result["reason"])
+        self.assertEqual("changed", result["background_window_status"])
+        self.assertNotIn("foreground_handoff_required", result)
+
+    def test_open_site_failure_stays_in_background_without_running_actions(self):
         with (
             mock.patch.object(browser_task, "_cli_version", return_value=(0, 1, 25)),
             mock.patch.object(browser_task.sessions, "_status", return_value={"can_reconnect_in_background": True, "supports_native_background_flag": True, "blockers": []}),
@@ -219,8 +290,8 @@ fn(page).then(res => process.stdout.write(JSON.stringify({ res, readinessTimeout
             result = browser_task.run_task({"url": "https://shop.example/orders", "open_site": True, "actions": [{"op": "click", "selector": "#submit"}], "read_summary": False})
         self.assertFalse(result["ok"])
         self.assertEqual("open_site_navigation_failed", result["reason"])
-        self.assertEqual("open_site_navigation_failed", result["foreground_handoff_required"]["reason"])
-        self.assertTrue(result["foreground_handoff_required"]["preserve_existing_tabs"])
+        self.assertNotIn("foreground_handoff_required", result)
+        self.assertTrue(result["background_only"])
         command.assert_called_once()
 
     def test_task_attaches_once_runs_on_exact_current_tab_and_detaches(self):
@@ -260,7 +331,8 @@ fn(page).then(res => process.stdout.write(JSON.stringify({ res, readinessTimeout
         command.assert_called_once()
         self.assertFalse(result["ok"])
         self.assertEqual("target_tab_unavailable", result["reason"])
-        self.assertTrue(result["foreground_handoff_required"]["preserve_existing_tabs"])
+        self.assertNotIn("foreground_handoff_required", result)
+        self.assertTrue(result["background_only"])
         self.assertFalse(result["active_tab_verified"])
 
     def test_unavailable_profile_never_attaches(self):
@@ -274,7 +346,8 @@ fn(page).then(res => process.stdout.write(JSON.stringify({ res, readinessTimeout
         attach.assert_not_called()
         self.assertFalse(result["available"])
         self.assertEqual(["profile_mismatch_or_unverified"], result["blockers"])
-        self.assertEqual("continue_existing_tab", result["foreground_handoff_required"]["intent"])
+        self.assertNotIn("foreground_handoff_required", result)
+        self.assertFalse(result["action_started"])
 
     def test_cli_version_check_precedes_browser_status(self):
         with (
@@ -310,7 +383,8 @@ fn(page).then(res => process.stdout.write(JSON.stringify({ res, readinessTimeout
             result = browser_task.run_task({"url": "https://shop.example/"})
         attach.assert_not_called()
         self.assertEqual(["unsupported_browser_version_for_background_attach"], result["blockers"])
-        self.assertEqual("continue_existing_tab", result["foreground_handoff_required"]["intent"])
+        self.assertNotIn("foreground_handoff_required", result)
+        self.assertFalse(result["action_started"])
 
     def test_custom_exact_profile_session_is_reused_without_detach(self):
         status = {

@@ -191,6 +191,15 @@ class BridgeError(Exception):
     pass
 
 
+class UiaOperationTimeout(BridgeError):
+    """A hard UIA deadline expired, with mutation status retained for callers."""
+
+    def __init__(self, timeout_s: float, *, needs_readback: bool) -> None:
+        self.needs_readback = needs_readback
+        suffix = "; an action may have taken effect, read back before retrying" if needs_readback else ""
+        super().__init__(f"UIA operation timed out after {timeout_s}s{suffix}")
+
+
 def _write_message(obj: dict[str, Any]) -> None:
     sys.stdout.write(json.dumps(obj, ensure_ascii=False, separators=(",", ":")) + "\n")
     sys.stdout.flush()
@@ -903,16 +912,21 @@ class _UiaDaemonClient:
                     raise BridgeError(f"Failed writing request to UIA worker: {exc}") from exc
 
                 deadline = time.monotonic() + timeout_s
+                needs_readback = payload.get("mode") == "batch" and any(
+                    isinstance(action, dict)
+                    and str(action.get("op", "")).lower() in {"set_value", "invoke", "toggle", "select", "expand", "collapse"}
+                    for action in payload.get("actions", [])
+                )
                 while True:
                     rem = deadline - time.monotonic()
                     if rem <= 0:
                         self._close_locked()
-                        raise BridgeError(f"UIA operation timed out after {timeout_s}s")
+                        raise UiaOperationTimeout(timeout_s, needs_readback=needs_readback)
                     try:
                         raw_line = self._queue.get(timeout=rem)
                     except queue.Empty:
                         self._close_locked()
-                        raise BridgeError(f"UIA operation timed out after {timeout_s}s")
+                        raise UiaOperationTimeout(timeout_s, needs_readback=needs_readback)
                     if raw_line is None:
                         err = self._drain_stderr()
                         self._close_locked()
@@ -1242,7 +1256,13 @@ def _call(name: str, args: Any) -> dict[str, Any]:
         payload = {"mode": "batch", "hwnd": hwnd, "actions": actions, "allowForeground": allow_foreground}
         if expected_pid is not None:
             payload["expectedPid"] = expected_pid
-        result = _run_uia(payload, allow_foreground=allow_foreground)
+        try:
+            result = _run_uia(payload, allow_foreground=allow_foreground)
+        except UiaOperationTimeout as exc:
+            if exc.needs_readback:
+                return {"ok": False, "error": str(exc), "needs_readback": True,
+                        "actionsMayHaveTakenEffect": True}
+            raise
         if resolved_hwnd is not None:
             result["resolvedHwnd"] = resolved_hwnd
         result.pop("autoSetFocus", None)
@@ -1900,7 +1920,7 @@ def _handle(req: dict[str, Any]) -> dict[str, Any] | None:
     if method == "initialize":
         params = req.get("params") if isinstance(req.get("params"), dict) else {}
         version = params.get("protocolVersion", "2024-11-05")
-        return {"jsonrpc": "2.0", "id": ident, "result": {"protocolVersion": version, "capabilities": {"tools": {"listChanged": False}}, "serverInfo": {"name": "antigravity-desktop-bridge", "version": "0.2.0"}}}
+        return {"jsonrpc": "2.0", "id": ident, "result": {"protocolVersion": version, "capabilities": {"tools": {"listChanged": False}}, "serverInfo": {"name": "antigravity-desktop-bridge", "version": "1.7.0"}}}
     if method == "ping":
         return {"jsonrpc": "2.0", "id": ident, "result": {}}
     if method == "tools/list":

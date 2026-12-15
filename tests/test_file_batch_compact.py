@@ -83,6 +83,22 @@ class FileBatchCompactTests(unittest.TestCase):
             table_ops.reconcile_tables(str(left), str(right), "id", columns_spec="value", out_json=str(report))
             self.assertIn('"field_diffs"', report.read_text(encoding="utf-8"))
 
+    def test_compact_never_publishes_a_report_that_failed_readback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            left, right, report = root / "left.csv", root / "right.csv", root / "report.json"
+            left.write_text("id,value\n1,a\n", encoding="utf-8")
+            right.write_text("id,value\n1,b\n", encoding="utf-8")
+            original = Path.read_bytes
+            with mock.patch.object(Path, "read_bytes", lambda p: b"{}" if p.suffix == ".tmp" else original(p)):
+                result = run_task._run_batch([{
+                    "op": "table-reconcile", "left": str(left), "right": str(right), "key": "id",
+                    "columns": "value", "out_json": str(report),
+                }], result_mode="compact")
+            self.assertFalse(result["ok"])
+            self.assertIn("verification failed", str(result))
+            self.assertFalse(report.exists())
+
     def test_batch_failure_keeps_already_published_report_pointer(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

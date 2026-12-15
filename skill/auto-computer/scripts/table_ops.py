@@ -50,11 +50,17 @@ def _col_to_index(col_letters: str) -> int:
 
 
 def _split_cell_ref(ref: str) -> int | None:
+    if ref and len(ref) > 1 and ref[1].isdigit() and "A" <= ref[0] <= "Z":
+        return ord(ref[0]) - ord("A")
     m = _COL_REF_RE.match(ref or "")
+    if m and (len(m[1]) > 3 or (len(m[1]) == 3 and m[1].upper() > "XFD")):
+        raise ValueError("Worksheet column exceeds Excel's XFD limit")
     return _col_to_index(m.group(1)) if m else None
 
 
 def _extract_si_text(elem: Any) -> str:
+    if len(elem) == 1 and _local_name(elem[0].tag) == "t":
+        return elem[0].text or ""
     parts: list[str] = []
 
     def walk(node: Any, in_rph: bool) -> None:
@@ -105,10 +111,11 @@ def _read_xlsx(path: Path, sheet_name: str | None = None) -> tuple[list[str], li
 
         shared_strings: list[str] = []
         if "xl/sharedStrings.xml" in namelist:
-            root_ss = ET.fromstring(zf.read("xl/sharedStrings.xml"))
-            for si in root_ss:
-                if _local_name(si.tag) == "si":
-                    shared_strings.append(_extract_si_text(si))
+            with zf.open("xl/sharedStrings.xml") as shared_stream:
+                for _event, elem in ET.iterparse(shared_stream, events=("end",)):
+                    if elem.tag == "si" or elem.tag.endswith("}si"):
+                        shared_strings.append(_extract_si_text(elem))
+                        elem.clear()
 
         wb_root = ET.fromstring(zf.read("xl/workbook.xml"))
         sheets: list[tuple[str, str]] = []
@@ -146,61 +153,62 @@ def _read_xlsx(path: Path, sheet_name: str | None = None) -> tuple[list[str], li
         if sheet_path not in namelist:
             raise ValueError(f"Worksheet XML not found inside archive: {sheet_path}")
 
-        ws_root = ET.fromstring(zf.read(sheet_path))
         row_map: dict[int, list[str]] = {}
         next_row_num = 1
         max_cols = 0
 
-        for elem in ws_root.iter():
-            if _local_name(elem.tag) != "row":
-                continue
-            row_num = _parse_row_number(elem, next_row_num)
-            next_row_num = row_num + 1
-            row_vals: dict[int, str] = {}
-            next_col = 0
-            for cell in elem:
-                if _local_name(cell.tag) != "c":
+        with zf.open(sheet_path) as sheet_stream:
+            for _event, elem in ET.iterparse(sheet_stream, events=("end",)):
+                if elem.tag != "row" and not elem.tag.endswith("}row"):
                     continue
-                ref = cell.attrib.get("r", "")
-                col_idx = _split_cell_ref(ref)
-                if col_idx is None:
-                    col_idx = next_col
-                next_col = col_idx + 1
+                row_num = _parse_row_number(elem, next_row_num)
+                next_row_num = row_num + 1
+                row_vals: dict[int, str] = {}
+                next_col = 0
+                for cell in elem:
+                    if _local_name(cell.tag) != "c":
+                        continue
+                    ref = cell.attrib.get("r", "")
+                    col_idx = _split_cell_ref(ref)
+                    if col_idx is None:
+                        col_idx = next_col
+                    next_col = col_idx + 1
 
-                ctype = cell.attrib.get("t", "")
-                val = ""
-                v_elem = None
-                is_elem = None
-                for ch in cell:
-                    lname = _local_name(ch.tag)
-                    if lname == "v":
-                        v_elem = ch
-                    elif lname == "is":
-                        is_elem = ch
+                    ctype = cell.attrib.get("t", "")
+                    val = ""
+                    v_elem = None
+                    is_elem = None
+                    for ch in cell:
+                        lname = _local_name(ch.tag)
+                        if lname == "v":
+                            v_elem = ch
+                        elif lname == "is":
+                            is_elem = ch
 
-                if ctype == "s":
-                    if v_elem is not None and v_elem.text is not None:
-                        idx = int(v_elem.text)
-                        val = shared_strings[idx] if 0 <= idx < len(shared_strings) else ""
-                elif ctype == "inlineStr":
-                    if is_elem is not None:
-                        val = _extract_si_text(is_elem)
-                elif ctype == "b":
-                    if v_elem is not None and v_elem.text is not None:
-                        val = "TRUE" if v_elem.text.strip() == "1" else "FALSE"
+                    if ctype == "s":
+                        if v_elem is not None and v_elem.text is not None:
+                            idx = int(v_elem.text)
+                            val = shared_strings[idx] if 0 <= idx < len(shared_strings) else ""
+                    elif ctype == "inlineStr":
+                        if is_elem is not None:
+                            val = _extract_si_text(is_elem)
+                    elif ctype == "b":
+                        if v_elem is not None and v_elem.text is not None:
+                            val = "TRUE" if v_elem.text.strip() == "1" else "FALSE"
+                    else:
+                        if v_elem is not None and v_elem.text is not None:
+                            val = v_elem.text
+
+                    row_vals[col_idx] = val
+                    if col_idx + 1 > max_cols:
+                        max_cols = col_idx + 1
+
+                if row_vals:
+                    row_len = max(row_vals.keys()) + 1
+                    row_map[row_num] = [row_vals.get(i, "") for i in range(row_len)]
                 else:
-                    if v_elem is not None and v_elem.text is not None:
-                        val = v_elem.text
-
-                row_vals[col_idx] = val
-                if col_idx + 1 > max_cols:
-                    max_cols = col_idx + 1
-
-            if row_vals:
-                row_len = max(row_vals.keys()) + 1
-                row_map[row_num] = [row_vals.get(i, "") for i in range(row_len)]
-            else:
-                row_map[row_num] = []
+                    row_map[row_num] = []
+                elem.clear()
 
         numbered_rows = sorted(row_map.items(), key=lambda kv: kv[0])
         for _, r in numbered_rows:
@@ -212,6 +220,7 @@ def _read_xlsx(path: Path, sheet_name: str | None = None) -> tuple[list[str], li
 
 def _read_csv(path: Path) -> list[list[str]]:
     import csv
+    import io
 
     raw = path.read_bytes()
     text = None
@@ -233,7 +242,7 @@ def _read_csv(path: Path) -> list[list[str]]:
     except Exception:
         pass
 
-    rows = [list(r) for r in csv.reader(text.splitlines(), delimiter=delim)]
+    rows = list(csv.reader(io.StringIO(text, newline=""), delimiter=delim))
     max_cols = max((len(r) for r in rows), default=0)
     for r in rows:
         if len(r) < max_cols:
@@ -332,14 +341,18 @@ def load_table(
         data_rows = [cells for _, cells in numbered_rows[first_idx + 1 :]]
 
     headers: list[str] = []
-    seen_hdr: dict[str, int] = {}
+    used_headers: set[str] = set()
+    next_suffix: dict[str, int] = {}
     for idx, h in enumerate(raw_headers):
-        clean = str(h).strip() or f"col_{idx + 1}"
-        if clean in seen_hdr:
-            seen_hdr[clean] += 1
-            clean = f"{clean}_{seen_hdr[clean]}"
-        else:
-            seen_hdr[clean] = 1
+        base = str(h).strip() or f"col_{idx + 1}"
+        clean = base
+        if clean in used_headers:
+            suffix = next_suffix.get(base, 2)
+            while f"{base}_{suffix}" in used_headers:
+                suffix += 1
+            clean = f"{base}_{suffix}"
+            next_suffix[base] = suffix + 1
+        used_headers.add(clean)
         headers.append(clean)
 
     records: list[dict[str, str]] = []
@@ -582,13 +595,20 @@ def reconcile_tables(
         if out_json:
             jp = Path(out_json).resolve()
             jp.parent.mkdir(parents=True, exist_ok=True)
-            payload = json.dumps(result, ensure_ascii=False, indent=2)
+            # Compact batch reports retain every field. Compare the exact UTF-8
+            # bytes on disk instead of building a second, large object graph.
+            payload = (json.dumps(result, ensure_ascii=False, separators=(",", ":"))
+                       if verify_outputs else json.dumps(result, ensure_ascii=False, indent=2))
             if no_replace_outputs:
                 tmp = _temporary_output_path(jp)
                 try:
-                    tmp.write_text(payload, encoding="utf-8")
-                    if verify_outputs and json.loads(tmp.read_text(encoding="utf-8")) != result:
-                        raise RuntimeError("reconciliation JSON verification failed")
+                    if verify_outputs:
+                        encoded = payload.encode("utf-8")
+                        tmp.write_bytes(encoded)
+                        if tmp.read_bytes() != encoded:
+                            raise RuntimeError("reconciliation JSON verification failed")
+                    else:
+                        tmp.write_text(payload, encoding="utf-8")
                     _publish_no_replace(tmp, jp)
                     created_artifacts["out_json"] = str(jp)
                 finally:
