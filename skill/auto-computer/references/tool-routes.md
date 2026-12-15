@@ -31,7 +31,7 @@ $py = if ($env:AUTO_COMPUTER_PYTHON) { $env:AUTO_COMPUTER_PYTHON } else { $runti
 
 ### 2) 日常浏览器
 
-- 需要最小化时新建连接，用户同意后在安装目录运行 `enable-quiet-browser.ps1 -Browser edge` 或 `-Browser chrome`，可选 `-Profile 'Profile 1'`。加载输出的扩展目录，在目标配置内进入网站点“允许本站”。不替用户确认。每浏览器限一个配置。旧 Playwright 通道首次配对用 `pair-browser.cmd`。
+- 最小化新建连接时，用户同意后在安装目录运行 `enable-quiet-browser.ps1 -Browser edge` 或 `-Browser chrome`，可选 `-Profile 'Profile 1'`。加载扩展目录，升级点“重新加载”。每个浏览器在目标配置中点一次“允许所有网站”，普通网站无需逐站授权。仅需当前站点可选“允许本站”。不替用户确认。每浏览器限一个配置。旧 Playwright 通道首次配对用 `pair-browser.cmd`。
 - `transport=native` 优先用 DOM，按需传 `frame` 指向唯一同源 iframe。仅 Playwright 支持 `format="aria"`。站点未授权、连接断开、窗口变化或目标冻结时不强制激活、不绕过授权。遇到 `would_open_window` 可读链接的 href，核实安全和目标后改用后台新页。原页面自行跳转先核实，禁止重复提交。
 - 只读任务用完即回收。需核实写结果时保留会话，再用最新票据回读。最后一次确认该页无需保留才传 `finish_page:true`，不能同时传 `keep_session:true`。用户原页、接手页、草稿与不明结果均保护。独立登录和旧的本机回退建议仍受下述授权边界约束。
 

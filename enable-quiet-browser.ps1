@@ -24,6 +24,6 @@ try {
 }
 if (-not $Disable -and -not $PrepareOnly) {
     Write-Host "In $Browser (profile $Profile), open $($Browser)://extensions and load the unpacked folder printed above."
-    Write-Host 'Within 15 minutes open the intended site, click Auto Computer and grant access to this site.'
+    Write-Host 'Already installed? Reload the extension. Within 15 minutes open Auto Computer and allow all websites once, or allow only the current site.'
     Write-Host 'Only one profile can be paired per browser. To unregister run the same command with -Disable.'
 }

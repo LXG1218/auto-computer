@@ -9,7 +9,9 @@ const claims = new Map();
 // Remember task-created destinations only while their tab is still around.
 // A login redirect must not spawn one new tab for each repeated request.
 const pendingSites = new Map();
-let port, opening, ready = false, lease, expiry, running;
+let port, opening, openingPair = false, ready = false, lease, expiry, running;
+let allSitesIntentUntil = 0;
+const allSites = {origins:["http://*/*","https://*/*"]};
 chrome.tabs.onActivated.addListener(({tabId}) => claims.delete(tabId));
 chrome.tabs.onRemoved.addListener(tabId => { claims.delete(tabId); pendingSites.delete(tabId); });
 chrome.tabs.onDetached.addListener(tabId => claims.delete(tabId));
@@ -208,7 +210,14 @@ async function execute(message, signal = {}) {
 
 async function connect(pair=false) {
   if (ready) return true;
-  if (opening) return opening;
+  if (opening) {
+    // A startup reconnect may be racing an explicit first pairing. It cannot
+    // consume the user's pairing request because its handshake lacks pair=true.
+    if (!pair || openingPair) return opening;
+    const connected = await opening.catch(()=>false);
+    return connected || connect(true);
+  }
+  openingPair = pair;
   opening = (async () => {
     let {install} = await chrome.storage.local.get("install");
     if (!install && !pair) return false;
@@ -250,12 +259,27 @@ async function connect(pair=false) {
       channel.postMessage({protocol:1,install,pair,browser:/Edg\//.test(navigator.userAgent)?"edge":"chrome"});
     });
   })();
-  try {return await opening;} finally {opening=undefined;}
+  try {return await opening;} finally {opening=undefined;openingPair=false;}
 }
+// A native permission dialog can dismiss the popup before request() resolves.
+// Only a recent explicit button press plus the browser grant can finish pairing.
+chrome.permissions.onAdded?.addListener(async permissions=>{
+  if (Date.now() >= allSitesIntentUntil || !permissions.origins?.some(o=>allSites.origins.includes(o))) return;
+  if (await chrome.permissions.contains(allSites)) {
+    allSitesIntentUntil = 0;
+    await connect(true).catch(()=>false);
+  }
+});
+chrome.permissions.onRemoved?.addListener(permissions=>{
+  if (!permissions.origins?.length) return;
+  allSitesIntentUntil = 0;
+  if (running) running.cancelled = true;
+});
 chrome.runtime.onMessage.addListener((m,sender,reply)=>{
   if (sender.id !== chrome.runtime.id || sender.url !== chrome.runtime.getURL("permission.html")) return;
+  if (m.type==="allSitesIntent") {allSitesIntentUntil=Date.now()+60000;reply({ok:true});return;}
   if (m.type==="status") {reply({ready});return;}
-  if (m.type==="pair") {connect(true).then(ok=>reply({ready:ok})).catch(()=>reply({ready:false}));return true;}
+  if (m.type==="pair") {allSitesIntentUntil=0;connect(true).then(ok=>reply({ready:ok})).catch(()=>reply({ready:false}));return true;}
 });
 chrome.runtime.onStartup.addListener(()=>connect());
 chrome.runtime.onInstalled.addListener(()=>connect());

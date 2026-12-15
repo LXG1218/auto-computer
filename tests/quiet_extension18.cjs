@@ -1,5 +1,6 @@
 // Optional real MV3 smoke test. Only a temporary, headless Chrome for Testing
-// profile is used. Loopback host access is pre-granted in the temporary copy.
+// profile is used. The temporary copy models the chosen permission after
+// approval. Test pages always use loopback, including in --all-sites mode.
 const { spawn } = require("node:child_process");
 const { once } = require("node:events");
 const { setTimeout: wait } = require("node:timers/promises");
@@ -9,6 +10,7 @@ const os = require("node:os");
 const http = require("node:http");
 const assert = require("node:assert/strict");
 const exe = process.env.AUTO_COMPUTER_TEST_CHROMIUM;
+const allSites = process.argv.includes("--all-sites");
 if (!exe) throw Error("Set AUTO_COMPUTER_TEST_CHROMIUM to the Chrome for Testing executable");
 
 async function run() {
@@ -23,7 +25,10 @@ async function run() {
     fs.cpSync(path.resolve(__dirname,"../skill/auto-computer/scripts/quiet-browser"),ext,{recursive:true});
     const file = path.join(ext,"manifest.json");
     const manifest = JSON.parse(fs.readFileSync(file,"utf8"));
-    manifest.host_permissions = ["http://127.0.0.1/*"];
+    manifest.host_permissions = allSites ? manifest.optional_host_permissions : ["http://127.0.0.1/*"];
+    if (allSites) delete manifest.optional_host_permissions;
+    // The test must never connect to an installed native host.
+    manifest.permissions = manifest.permissions.filter(p=>p!=="nativeMessaging");
     fs.writeFileSync(file,JSON.stringify(manifest));
     await new Promise(r=>server.listen(0,"127.0.0.1",r));
     const url = "http://127.0.0.1:"+server.address().port;
@@ -66,11 +71,16 @@ async function run() {
       if(exceptionDetails)throw Error(exceptionDetails.exception?.description || exceptionDetails.text);
       return result.value;
     }};
-    const data = await sw.evaluate(async base=>{
+    const data = await sw.evaluate(async ({base})=>{
       const task = (pathname,actions,opts={})=>execute({task:{url:base+pathname,actions,...opts},until:Date.now()/1000+8});
-      const [first] = await chrome.tabs.query({active:true,windowType:"normal"});
-      const opened = await loadedTab(first.id,Date.now()+5000,{});
-      if (opened.url !== base+"/original" || opened.status !== "complete") throw Error("fixture not loaded");
+      let first;
+      for (let n=0;n<100;n++) {
+        const tabs = await chrome.tabs.query({active:true,windowType:"normal"});
+        first = tabs.find(tab=>tab.url===base+"/original" && tab.status==="complete" && !tab.pendingUrl);
+        if (first) break;
+        await sleep(50);
+      }
+      if (!first) throw Error("fixture not loaded");
       const snapshot = async () => {
         const window = await chrome.windows.get(first.windowId);
         const tabs = await chrome.tabs.query({windowId:first.windowId});
@@ -91,9 +101,14 @@ async function run() {
       const write = await task("/form",[{op:"fill",selector:"#q",value:"done"},{op:"read",selector:"#q",text_limit:60}],
         {open_site:true,finish_page:true});
       const blocked = await task("/linked",[{op:"click",selector:"a"}],{open_site:true});
+      const otherHost = base.replace("127.0.0.1","localhost")+"/new-site";
+      const other = await execute({task:{url:otherHost,open_site:true,actions:[
+        {op:"fill",selector:"#q",value:"another host"},{op:"read",selector:"#q",text_limit:60}
+      ],finish_page:true},until:Date.now()/1000+8});
+      const httpsPermission = await chrome.permissions.contains({origins:["https://example.test/*"]});
       const after = await snapshot();
-      return {initial,before,existing,afterExisting,read,afterRead,write,blocked,after};
-    },url);
+      return {initial,before,existing,afterExisting,read,afterRead,write,blocked,other,httpsPermission,after};
+    },{base:url});
     console.log(JSON.stringify(data));
     assert.equal(data.before.active,data.initial.active);
     assert.equal(data.before.state,"minimized");
@@ -109,6 +124,15 @@ async function run() {
     assert.equal(data.write.page_closed,true);
     assert.equal(data.blocked.reason,"would_open_window");
     assert.equal(data.blocked.page_closed,true);
+    assert.equal(data.httpsPermission,allSites);
+    if (allSites) {
+      assert.ok(data.other.ok,data.other.reason);
+      assert.equal(data.other.steps[1].text,"another host");
+      assert.equal(data.other.page_closed,true);
+    } else {
+      assert.equal(data.other.reason,"site_not_granted");
+      assert.equal(data.other.action_started,false);
+    }
     assert.ok((await command("Target.getTargets")).targetInfos.some(t=>t.url===url+"/original"));
   } finally {
     if (proc && proc.exitCode===null) {

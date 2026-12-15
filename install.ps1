@@ -257,7 +257,7 @@ foreach ($name in $mcpFiles) {
 }
 Copy-TreePreservingExtras $skillSrc $skillDir (Join-Path $backupRoot 'runtime-skill')
 $runtimeState = [ordered]@{
-    version = '1.8.0'
+    version = '1.8.1'
     home = $HomeDir
     python = $venvPy
     tools = $toolsDir

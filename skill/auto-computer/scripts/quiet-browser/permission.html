@@ -1,11 +1,31 @@
 <!doctype html>
-<html lang="zh-CN"><head><meta charset="utf-8"><title>Auto Computer</title>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>Auto Computer</title>
 <style>
-body{font:14px/1.55 system-ui;margin:18px;width:258px;color:#172438}
-h1{font-size:16px;margin:0} strong{display:block;overflow-wrap:anywhere;margin-top:8px}
-p{margin:8px 0;color:#435064}button{border:0;border-radius:7px;padding:9px 12px;background:#164cb9;color:white;font:inherit;cursor:pointer}button:disabled{opacity:.65} #revoke{background:#edf1f8;color:#29364e;margin-left:5px}
-</style></head>
-<body><h1>Auto Computer 后台授权</h1>
-<strong id="site"></strong><p>允许本机 Agent 在此网站读取页面、填写和点击。请确认当前浏览器账号正确。</p>
-<button id="allow" disabled>允许本站</button><button id="revoke" disabled>撤销本站</button>
-<p role="status" id="status"></p><script src="permission.js"></script></body></html>
+body{font:14px/1.55 system-ui;margin:18px;width:278px;color:#172438}
+h1{font-size:16px;margin:0}
+p{margin:8px 0;color:#435064}
+button{border:0;border-radius:7px;padding:9px 12px;background:#164cb9;color:white;font:inherit;cursor:pointer;margin:3px 4px 3px 0}
+button:disabled{opacity:.65;cursor:default}
+.secondary{background:#edf1f8;color:#29364e}
+#revokeAll:disabled,#revoke:disabled{display:none}
+#siteAccess{border-top:1px solid #e4e8f0;margin-top:12px;padding-top:4px}
+#allowAll{width:100%;margin-right:0;font-weight:600}
+#site{display:block;overflow-wrap:anywhere;margin-top:8px}
+#status{min-height:22px}
+</style>
+</head>
+<body>
+<h1>Auto Computer 后台授权</h1>
+<p>授权一次，本机 Agent 就能在当前浏览器配置的所有普通网页上读取、填写和点击。隐私窗口和浏览器受保护页面除外。</p>
+<button id="allowAll" disabled>允许所有网站</button><button id="revokeAll" class="secondary" disabled>撤销全站授权</button>
+<section id="siteAccess" hidden>
+<p id="site"></p>
+<button id="allow" class="secondary" disabled>允许本站</button><button id="revoke" class="secondary" disabled>撤销本站</button>
+</section>
+<p role="status" id="status"></p>
+<script src="permission.js"></script>
+</body>
+</html>

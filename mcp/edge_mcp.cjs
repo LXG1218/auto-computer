@@ -2265,7 +2265,7 @@ async function handle(req, reqCtx = null) {
   if (method === "notifications/initialized" || (typeof method === "string" && method.startsWith("notifications/"))) return null;
   if (method === "initialize") {
     const version = req.params && req.params.protocolVersion || "2024-11-05";
-    return { jsonrpc: "2.0", id, result: { protocolVersion: version, capabilities: { tools: { listChanged: false } }, serverInfo: { name: "antigravity-edge-bridge", version: "1.8.0" } } };
+    return { jsonrpc: "2.0", id, result: { protocolVersion: version, capabilities: { tools: { listChanged: false } }, serverInfo: { name: "antigravity-edge-bridge", version: "1.8.1" } } };
   }
   if (method === "ping") return { jsonrpc: "2.0", id, result: {} };
   if (method === "tools/list") return { jsonrpc: "2.0", id, result: { tools: TOOLS } };

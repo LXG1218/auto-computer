@@ -1936,7 +1936,7 @@ def _handle(req: dict[str, Any]) -> dict[str, Any] | None:
     if method == "initialize":
         params = req.get("params") if isinstance(req.get("params"), dict) else {}
         version = params.get("protocolVersion", "2024-11-05")
-        return {"jsonrpc": "2.0", "id": ident, "result": {"protocolVersion": version, "capabilities": {"tools": {"listChanged": False}}, "serverInfo": {"name": "antigravity-desktop-bridge", "version": "1.8.0"}}}
+        return {"jsonrpc": "2.0", "id": ident, "result": {"protocolVersion": version, "capabilities": {"tools": {"listChanged": False}}, "serverInfo": {"name": "antigravity-desktop-bridge", "version": "1.8.1"}}}
     if method == "ping":
         return {"jsonrpc": "2.0", "id": ident, "result": {}}
     if method == "tools/list":
